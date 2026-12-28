@@ -1,0 +1,15 @@
+dist/
+target/
+bin/
+obj/
+.vs/
+data/
+worker/.wrangler/
+*.db
+*.pdb
+*.log
+.env
+settings.json
+PLAN.md
+REVIEW.md
+RELEASE_NOTES.md

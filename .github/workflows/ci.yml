@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run kryonweb unit tests
+        run: cargo test -p kryonweb
+
+      - name: Build kryonweb release binary
+        shell: pwsh
+        run: |
+          cargo build --release -p kryonweb
+          New-Item -ItemType Directory -Force -Path dist/win-x64 | Out-Null
+          Copy-Item -LiteralPath target/release/kryonweb.exe -Destination dist/win-x64/KryonWeb.exe -Force
+
+      - name: Run kryonweb-setup unit tests
+        run: cargo test -p kryonweb-setup
+
+      - name: Build kryonweb-setup release binary
+        run: cargo build --release -p kryonweb-setup

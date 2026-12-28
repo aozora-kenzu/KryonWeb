@@ -1,0 +1,9 @@
+KryonWeb Portable Mode
+======================
+
+When this "data" folder sits next to KryonWeb.exe, KryonWeb stores all
+settings, bookmarks, history, encrypted passwords, extensions, custom filter
+lists, and WebView2 profile data inside this folder instead of %LOCALAPPDATA%.
+
+To back up or move KryonWeb, simply copy the entire folder.
+To reset KryonWeb, close the browser and remove the files inside "data".

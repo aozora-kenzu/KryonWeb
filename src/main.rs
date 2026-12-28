@@ -1,0 +1,98 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod blocker;
+mod brand_ui;
+mod config;
+mod crypto;
+mod data;
+mod default_browser;
+mod dialog;
+mod downloads;
+mod engine;
+mod extensions;
+mod gfx;
+mod http;
+mod i18n;
+mod instance;
+mod pages;
+mod panel;
+mod passwords;
+mod popup;
+mod svg_icon;
+mod sync;
+mod tab;
+mod theme;
+mod translate;
+mod ui;
+mod updater;
+mod wallpaper;
+mod webapp;
+mod welcome;
+
+use windows::core::HSTRING;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+fn show_fatal_error(title: &str, err: &dyn std::fmt::Display) {
+    let msg = format!("{title}:\n\n{err}");
+    eprintln!("{msg}");
+    let title_w = HSTRING::from(title);
+    let msg_w = HSTRING::from(msg);
+    unsafe {
+        let _ = MessageBoxW(None, &msg_w, &title_w, MB_OK | MB_ICONERROR);
+    }
+}
+
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    if let Some(wa) = webapp::parse_webapp_args() {
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(&wa.app_id));
+        }
+        let _gdiplus = gfx::GdiPlusGuard::init();
+        if let Err(err) = app::App::run(Some(wa.url.clone()), None, Some(wa)) {
+            show_fatal_error("KryonWeb Web App Error", &err);
+        }
+        drop(_gdiplus);
+        unsafe { CoUninitialize(); }
+        return;
+    }
+
+    let initial_url = std::env::args().nth(1).and_then(|arg| {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with("--") {
+            None
+        } else {
+            Some(config::resolve_address_input(
+                trimmed,
+                config::DEFAULT_SEARCH_TEMPLATE,
+            ))
+        }
+    });
+
+    let storage = config::Storage::detect();
+    let browser_app_id = webapp::browser_app_id_for(&storage.root);
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(&browser_app_id));
+    }
+
+    let _gdiplus = gfx::GdiPlusGuard::init();
+
+    if let Err(err) = app::App::run(initial_url, None, None) {
+        show_fatal_error("KryonWeb Fatal Error", &err);
+    }
+
+    drop(_gdiplus);
+    unsafe {
+        CoUninitialize();
+    }
+}

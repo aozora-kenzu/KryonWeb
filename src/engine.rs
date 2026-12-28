@@ -1,0 +1,2167 @@
+use crate::blocker::Blocker;
+use crate::config::{doh_template_for_config, AppConfig, Storage};
+use crate::downloads::DownloadState;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::rc::Rc;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
+    ICoreWebView2,
+    ICoreWebView2AcceleratorKeyPressedEventHandler, ICoreWebView2BrowserExtension,
+    ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2DownloadOperation,
+    ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2Profile7,
+    ICoreWebView2WebResourceRequestedEventHandler, ICoreWebView2_11, ICoreWebView2_13,
+    ICoreWebView2_15, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
+    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE,
+    COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+};
+use webview2_com::{
+    AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
+    BytesReceivedChangedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
+    CapturePreviewCompletedHandler, ContextMenuRequestedEventHandler,
+    CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
+    FaviconChangedEventHandler, GetFaviconCompletedHandler,
+    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
+    SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+};
+use windows::core::{w, Interface, HSTRING, PWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::System::Com::STREAM_SEEK_SET;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_APP};
+
+pub const WM_APP_WEBVIEW_EVENT: u32 = WM_APP + 1;
+
+const COSMETIC_JS: &str = include_str!("../assets/cosmetic.js");
+const JSON_VIEWER_JS: &str = include_str!("../assets/json_viewer.js");
+const CWS_HELPER_JS: &str = include_str!("../assets/cws_helper.js");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptTag {
+    TranslateExtract,
+    TranslateSelection,
+    TranslateApply,
+    TranslateRestore,
+    Autofill,
+    MediaAction,
+}
+
+#[derive(Debug, Clone)]
+pub enum WebViewEvent {
+    EnvReady {
+        is_private: bool,
+    },
+    EnvFailed {
+        #[allow(dead_code)]
+        is_private: bool,
+        message: String,
+    },
+    NavigationStarting {
+        tab_id: u64,
+        url: String,
+    },
+    NavigationCompleted {
+        tab_id: u64,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    SourceChanged {
+        tab_id: u64,
+        url: String,
+    },
+    TitleChanged {
+        tab_id: u64,
+        title: String,
+    },
+    HistoryChanged {
+        tab_id: u64,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    NewTabRequested {
+        url: String,
+        is_private: bool,
+    },
+    AdBlocked {
+        tab_id: u64,
+    },
+    AudioStateChanged {
+        tab_id: u64,
+        playing: bool,
+        muted: bool,
+    },
+    DownloadUpdated {
+        id: u64,
+        filename: String,
+        path: String,
+        url: String,
+        received: i64,
+        total: i64,
+        state: DownloadState,
+    },
+    ScriptResult {
+        tab_id: u64,
+        tag: ScriptTag,
+        json_result: String,
+    },
+    ExtensionLoaded {
+        path: String,
+        runtime_id: String,
+    },
+    FaviconUpdated {
+        tab_id: u64,
+        png_bytes: Vec<u8>,
+    },
+    PreviewCaptured {
+        tab_id: u64,
+        png_bytes: Vec<u8>,
+    },
+    InstallStoreExtension {
+        tab_id: u64,
+        ext_id: String,
+    },
+    ExtPopupCloseRequested,
+    ExtPopupMeasured {
+        width: i32,
+        height: i32,
+    },
+    AcceleratorKey {
+        vk: u32,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    },
+    ContextMenuRequested {
+        tab_id: u64,
+        screen_x: i32,
+        screen_y: i32,
+        link_url: Option<String>,
+        img_url: Option<String>,
+        selection: Option<String>,
+        is_editable: bool,
+        page_url: String,
+    },
+}
+
+struct TabController {
+    controller: ICoreWebView2Controller,
+    webview: ICoreWebView2,
+    #[allow(dead_code)]
+    is_private: bool,
+}
+
+#[derive(Clone)]
+struct PendingNav {
+    url: String,
+    is_private: bool,
+    bounds: RECT,
+}
+
+#[derive(Clone)]
+struct PendingExtPopup {
+    hwnd: HWND,
+    url: String,
+    bounds: RECT,
+}
+
+#[derive(Clone)]
+pub struct EngineConfig {
+    pub adblock_enabled: bool,
+    pub cosmetic_adblock: bool,
+    pub darken_websites: bool,
+    pub hardware_acceleration: bool,
+    pub force_smooth_animations: bool,
+    pub reduced_motion: bool,
+    pub download_folder: String,
+    pub doh_provider: String,
+    pub custom_doh_url: String,
+    pub extensions_enabled: bool,
+    pub language: String,
+    pub extension_paths: Vec<String>,
+}
+
+impl EngineConfig {
+    pub fn from_app(cfg: &AppConfig, extension_paths: Vec<String>) -> Self {
+        Self {
+            adblock_enabled: cfg.adblock_enabled,
+            cosmetic_adblock: cfg.cosmetic_adblock,
+            darken_websites: cfg.darken_websites,
+            hardware_acceleration: cfg.hardware_acceleration,
+            force_smooth_animations: cfg.force_smooth_animations,
+            reduced_motion: cfg.reduced_motion,
+            download_folder: cfg.effective_download_dir().to_string_lossy().to_string(),
+            doh_provider: cfg.doh_provider.clone(),
+            custom_doh_url: cfg.custom_doh_url.clone(),
+            extensions_enabled: cfg.extensions_enabled,
+            language: cfg.language.clone(),
+            extension_paths,
+        }
+    }
+}
+
+pub fn webview2_runtime_version() -> String {
+    unsafe {
+        let mut ver = PWSTR::null();
+        if GetAvailableCoreWebView2BrowserVersionString(None, &mut ver).is_ok() && !ver.is_null() {
+            let s = pwstr_to_string(ver);
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    "Unknown".to_string()
+}
+
+fn motion_cdp_json(force_smooth: bool, reduced_motion: bool) -> &'static str {
+    if reduced_motion {
+        r#"{"features":[{"name":"prefers-reduced-motion","value":"reduce"}]}"#
+    } else if force_smooth {
+        r#"{"features":[{"name":"prefers-reduced-motion","value":"no-preference"}]}"#
+    } else {
+        r#"{"features":[]}"#
+    }
+}
+
+fn apply_motion_cdp(webview: &ICoreWebView2, force_smooth: bool, reduced_motion: bool) {
+    let params = HSTRING::from(motion_cdp_json(force_smooth, reduced_motion));
+    let cb = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_hr, _res| Ok(())));
+    unsafe {
+        let _ = webview.CallDevToolsProtocolMethod(w!("Emulation.setEmulatedMedia"), &params, &cb);
+    }
+}
+
+pub fn current_app_memory_mb() -> f64 {
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).as_bool() {
+            pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)
+        } else {
+            6.5
+        }
+    }
+}
+
+const DARKEN_CSS_JS: &str = r#"(() => {
+  if (document.getElementById('kryon-darken-style')) return;
+  const s = document.createElement('style');
+  s.id = 'kryon-darken-style';
+  s.textContent = 'html { filter: invert(0.92) hue-rotate(180deg) !important; background: #111 !important; } img, video, picture, canvas, svg { filter: invert(1) hue-rotate(180deg) !important; }';
+  (document.head || document.documentElement).appendChild(s);
+})();"#;
+
+pub struct WebViewManager {
+    hwnd: HWND,
+    storage: Storage,
+    blocker: Rc<RefCell<Blocker>>,
+    cosmetic_enabled: bool,
+    darken_websites: bool,
+    hardware_acceleration: bool,
+    motion_prefs: Rc<RefCell<(bool, bool)>>,
+    download_folder: String,
+    doh_provider: String,
+    custom_doh_url: String,
+    extensions_enabled: bool,
+    language: String,
+    startup_extensions: Vec<String>,
+    extensions_loaded: Rc<RefCell<bool>>,
+    loaded_extensions: Rc<RefCell<HashMap<String, ICoreWebView2BrowserExtension>>>,
+    events: Rc<RefCell<VecDeque<WebViewEvent>>>,
+    env_normal: Rc<RefCell<Option<ICoreWebView2Environment>>>,
+    env_private: Rc<RefCell<Option<ICoreWebView2Environment>>>,
+    env_normal_init: bool,
+    env_private_init: bool,
+    controllers: Rc<RefCell<HashMap<u64, TabController>>>,
+    ext_popup_controller: Rc<RefCell<Option<(ICoreWebView2Controller, ICoreWebView2)>>>,
+    ext_popup_creating: Rc<RefCell<bool>>,
+    pending_ext_popup: Option<PendingExtPopup>,
+    downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
+    next_download_id: Rc<RefCell<u64>>,
+    pending: HashMap<u64, PendingNav>,
+    creating: Rc<RefCell<HashMap<u64, bool>>>,
+    active_visible_tab: Rc<RefCell<Option<u64>>>,
+    latest_bounds: Rc<RefCell<RECT>>,
+    bg_color: COREWEBVIEW2_COLOR,
+}
+
+impl WebViewManager {
+    pub fn new(hwnd: HWND, storage: Storage, cfg: EngineConfig) -> Self {
+        let mut blocker = Blocker::new(cfg.adblock_enabled);
+        blocker.load_custom_rules_from_file(&storage.custom_filters_path());
+        Self {
+            hwnd,
+            storage,
+            blocker: Rc::new(RefCell::new(blocker)),
+            cosmetic_enabled: cfg.cosmetic_adblock,
+            darken_websites: cfg.darken_websites,
+            hardware_acceleration: cfg.hardware_acceleration,
+            motion_prefs: Rc::new(RefCell::new((cfg.force_smooth_animations, cfg.reduced_motion))),
+            download_folder: cfg.download_folder,
+            doh_provider: cfg.doh_provider,
+            custom_doh_url: cfg.custom_doh_url,
+            extensions_enabled: cfg.extensions_enabled,
+            language: cfg.language,
+            startup_extensions: cfg.extension_paths,
+            extensions_loaded: Rc::new(RefCell::new(false)),
+            loaded_extensions: Rc::new(RefCell::new(HashMap::new())),
+            events: Rc::new(RefCell::new(VecDeque::new())),
+            env_normal: Rc::new(RefCell::new(None)),
+            env_private: Rc::new(RefCell::new(None)),
+            env_normal_init: false,
+            env_private_init: false,
+            controllers: Rc::new(RefCell::new(HashMap::new())),
+            ext_popup_controller: Rc::new(RefCell::new(None)),
+            ext_popup_creating: Rc::new(RefCell::new(false)),
+            pending_ext_popup: None,
+            downloads: Rc::new(RefCell::new(HashMap::new())),
+            next_download_id: Rc::new(RefCell::new(1)),
+            pending: HashMap::new(),
+            creating: Rc::new(RefCell::new(HashMap::new())),
+            active_visible_tab: Rc::new(RefCell::new(None)),
+            latest_bounds: Rc::new(RefCell::new(RECT::default())),
+            bg_color: COREWEBVIEW2_COLOR {
+                A: 255,
+                R: 0x0B,
+                G: 0x0D,
+                B: 0x14,
+            },
+        }
+    }
+
+    pub fn set_adblock_enabled(&self, enabled: bool) {
+        self.blocker.borrow_mut().enabled = enabled;
+    }
+
+    pub fn set_darken_websites(&mut self, enabled: bool) {
+        self.darken_websites = enabled;
+    }
+
+    pub fn set_motion_prefs(&mut self, force_smooth: bool, reduced_motion: bool) {
+        *self.motion_prefs.borrow_mut() = (force_smooth, reduced_motion);
+        let map = self.controllers.borrow();
+        for tc in map.values() {
+            apply_motion_cdp(&tc.webview, force_smooth, reduced_motion);
+        }
+    }
+
+    pub fn set_download_folder(&mut self, folder: String) {
+        self.download_folder = folder;
+    }
+
+    pub fn set_zoom(&self, tab_id: u64, factor: f64) {
+        if let Some(tc) = self.controllers.borrow().get(&tab_id) {
+            unsafe {
+                let _ = tc.controller.SetZoomFactor(factor);
+            }
+        }
+    }
+
+    pub fn loaded_tab_count(&self) -> usize {
+        self.controllers.borrow().len()
+    }
+
+    pub fn suspend_tab(&self, tab_id: u64) {
+        if let Some(tc) = self.controllers.borrow().get(&tab_id) {
+            unsafe {
+                let _ = tc.controller.SetIsVisible(false);
+            }
+            if let Ok(wv3) = tc.webview.cast::<ICoreWebView2_3>() {
+                let cb = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
+                unsafe {
+                    let _ = wv3.TrySuspend(&cb);
+                }
+            }
+        }
+    }
+
+    pub fn douse_other_tabs(&mut self, active_tab_id: u64, protected_ids: &[u64]) -> usize {
+        let to_close: Vec<u64> = self
+            .controllers
+            .borrow()
+            .keys()
+            .copied()
+            .filter(|&id| id != active_tab_id && !protected_ids.contains(&id))
+            .collect();
+        let count = to_close.len();
+        for id in to_close {
+            self.close_tab(id);
+        }
+        count
+    }
+
+    pub fn set_cosmetic_enabled(&mut self, enabled: bool) {
+        self.cosmetic_enabled = enabled;
+    }
+
+    #[allow(dead_code)]
+    pub fn reload_custom_filters(&self) -> usize {
+        self.blocker
+            .borrow_mut()
+            .load_custom_rules_from_file(&self.storage.custom_filters_path())
+    }
+
+    pub fn rule_count(&self) -> usize {
+        self.blocker.borrow().rule_count()
+    }
+
+    pub fn set_bg_color(&mut self, r: u8, g: u8, b: u8) {
+        self.bg_color = COREWEBVIEW2_COLOR {
+            A: 255,
+            R: r,
+            G: g,
+            B: b,
+        };
+        let map = self.controllers.borrow();
+        for tc in map.values() {
+            if let Ok(c2) = tc.controller.cast::<ICoreWebView2Controller2>() {
+                unsafe {
+                    let _ = c2.SetDefaultBackgroundColor(self.bg_color);
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_engine_active(&self) -> bool {
+        self.env_normal.borrow().is_some()
+            || self.env_private.borrow().is_some()
+            || !self.controllers.borrow().is_empty()
+    }
+
+    pub fn drain_events(&self) -> Vec<WebViewEvent> {
+        self.events.borrow_mut().drain(..).collect()
+    }
+
+    pub fn on_env_ready(&mut self, is_private: bool, active_tab_id: Option<u64>, bounds: RECT) {
+        *self.latest_bounds.borrow_mut() = bounds;
+        *self.active_visible_tab.borrow_mut() = active_tab_id;
+        let ready_ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.is_private == is_private)
+            .map(|(id, _)| *id)
+            .collect();
+        for tab_id in ready_ids {
+            if let Some(nav) = self.pending.remove(&tab_id) {
+                self.create_controller(tab_id, &nav.url, nav.is_private, bounds);
+            }
+        }
+        if !is_private {
+            if let Some(p) = self.pending_ext_popup.take() {
+                self.create_ext_popup_controller(p.hwnd, &p.url, p.bounds);
+            }
+        }
+        if let Some(id) = active_tab_id {
+            self.show_only(id, bounds);
+        } else {
+            self.hide_all();
+        }
+    }
+
+    fn hide_other_controllers(&self, except_tab_id: u64) {
+        for (&id, tc) in self.controllers.borrow().iter() {
+            if id != except_tab_id {
+                unsafe {
+                    let _ = tc.controller.SetIsVisible(false);
+                }
+            }
+        }
+    }
+
+    pub fn open_url(
+        &mut self,
+        tab_id: u64,
+        url: &str,
+        is_private: bool,
+        bounds: RECT,
+        visible: bool,
+    ) {
+        *self.latest_bounds.borrow_mut() = bounds;
+        if visible {
+            *self.active_visible_tab.borrow_mut() = Some(tab_id);
+            self.hide_other_controllers(tab_id);
+        } else if *self.active_visible_tab.borrow() == Some(tab_id) {
+            *self.active_visible_tab.borrow_mut() = None;
+        }
+        if let Some(tc) = self.controllers.borrow().get(&tab_id) {
+            let wide = HSTRING::from(url);
+            unsafe {
+                if visible {
+                    if let Ok(wv3) = tc.webview.cast::<ICoreWebView2_3>() {
+                        let _ = wv3.Resume();
+                    }
+                }
+                let _ = tc.controller.SetBounds(bounds);
+                let _ = tc.controller.SetIsVisible(visible);
+                let _ = tc.webview.Navigate(&wide);
+            }
+            return;
+        }
+
+        if self.creating.borrow().contains_key(&tab_id) {
+            self.pending.insert(
+                tab_id,
+                PendingNav {
+                    url: url.to_string(),
+                    is_private,
+                    bounds,
+                },
+            );
+            return;
+        }
+
+        let env_ready = if is_private {
+            self.env_private.borrow().is_some()
+        } else {
+            self.env_normal.borrow().is_some()
+        };
+
+        if env_ready {
+            self.create_controller(tab_id, url, is_private, bounds);
+        } else {
+            self.pending.insert(
+                tab_id,
+                PendingNav {
+                    url: url.to_string(),
+                    is_private,
+                    bounds,
+                },
+            );
+            self.ensure_env(is_private);
+        }
+    }
+
+    pub fn show_only(&self, active_tab_id: u64, bounds: RECT) {
+        *self.latest_bounds.borrow_mut() = bounds;
+        *self.active_visible_tab.borrow_mut() = Some(active_tab_id);
+        let map = self.controllers.borrow();
+        for (&id, tc) in map.iter() {
+            unsafe {
+                if id == active_tab_id {
+                    if let Ok(wv3) = tc.webview.cast::<ICoreWebView2_3>() {
+                        let _ = wv3.Resume();
+                    }
+                    let _ = tc.controller.SetBounds(bounds);
+                    let _ = tc.controller.SetIsVisible(true);
+                } else {
+                    let _ = tc.controller.SetIsVisible(false);
+                }
+            }
+        }
+    }
+
+    pub fn hide_all(&self) {
+        *self.active_visible_tab.borrow_mut() = None;
+        for tc in self.controllers.borrow().values() {
+            unsafe {
+                let _ = tc.controller.SetIsVisible(false);
+            }
+        }
+    }
+
+    pub fn resize_active(&mut self, active_tab_id: u64, bounds: RECT) {
+        *self.latest_bounds.borrow_mut() = bounds;
+        for p in self.pending.values_mut() {
+            p.bounds = bounds;
+        }
+        if let Some(tc) = self.controllers.borrow().get(&active_tab_id) {
+            unsafe {
+                let _ = tc.controller.SetBounds(bounds);
+            }
+        }
+    }
+
+    pub fn go_back(&self, tab_id: u64) {
+        if let Some(tc) = self.controllers.borrow().get(&tab_id) {
+            unsafe {
+                let _ = tc.webview.GoBack();
+            }
+        }
+    }
+
+    pub fn go_forward(&self, tab_id: u64) {
+        if let Some(tc) = self.controllers.borrow().get(&tab_id) {
+            unsafe {
+                let _ = tc.webview.GoForward();
+            }
+        }
+    }
+
+    pub fn reload(&self, tab_id: u64) {
+        if let Some(tc) = self.controllers.borrow().get(&tab_id) {
+            unsafe {
+                let _ = tc.webview.Reload();
+            }
+        }
+    }
+
+    pub fn stop(&self, tab_id: u64) {
+        if let Some(tc) = self.controllers.borrow().get(&tab_id) {
+            unsafe {
+                let _ = tc.webview.Stop();
+            }
+        }
+    }
+
+    pub fn focus(&self, tab_id: u64) {
+        if let Some(tc) = self.controllers.borrow().get(&tab_id) {
+            unsafe {
+                let _ = tc
+                    .controller
+                    .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+        }
+    }
+
+    pub fn open_devtools(&self, tab_id: u64) {
+        if let Some(tc) = self.controllers.borrow().get(&tab_id) {
+            unsafe {
+                let _ = tc.webview.OpenDevToolsWindow();
+            }
+        }
+    }
+
+    pub fn toggle_mute(&self, tab_id: u64) -> Option<bool> {
+        let map = self.controllers.borrow();
+        let tc = map.get(&tab_id)?;
+        let wv8 = tc.webview.cast::<ICoreWebView2_8>().ok()?;
+        unsafe {
+            let mut muted = windows::core::BOOL(0);
+            if wv8.IsMuted(&mut muted).is_ok() {
+                let next = !muted.as_bool();
+                let _ = wv8.SetIsMuted(next);
+                return Some(next);
+            }
+        }
+        None
+    }
+
+    pub fn capture_tab_preview(&self, tab_id: u64) {
+        let map = self.controllers.borrow();
+        let Some(tc) = map.get(&tab_id) else {
+            return;
+        };
+        let Some(stream) = (unsafe { SHCreateMemStream(None) }) else {
+            return;
+        };
+        let stream_read = stream.clone();
+        let events = Rc::clone(&self.events);
+        let hwnd = self.hwnd;
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+            if hr.is_err() {
+                return Ok(());
+            }
+            unsafe {
+                let _ = stream_read.Seek(0, STREAM_SEEK_SET, None);
+            }
+            let mut png_bytes = Vec::new();
+            let mut chunk = [0u8; 16384];
+            loop {
+                let mut read: u32 = 0;
+                let status = unsafe {
+                    stream_read.Read(
+                        chunk.as_mut_ptr() as *mut _,
+                        chunk.len() as u32,
+                        Some(&mut read),
+                    )
+                };
+                if status.is_err() || read == 0 {
+                    break;
+                }
+                png_bytes.extend_from_slice(&chunk[..read as usize]);
+                if png_bytes.len() > 4 * 1024 * 1024 {
+                    break;
+                }
+            }
+            if !png_bytes.is_empty() {
+                push_event(
+                    &events,
+                    hwnd,
+                    WebViewEvent::PreviewCaptured { tab_id, png_bytes },
+                );
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = tc.webview.CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &handler,
+            );
+        }
+    }
+
+    pub fn execute_script(&self, tab_id: u64, js: &str, tag: ScriptTag) {
+        let map = self.controllers.borrow();
+        let Some(tc) = map.get(&tab_id) else {
+            return;
+        };
+        let events = Rc::clone(&self.events);
+        let hwnd = self.hwnd;
+        let script_w = HSTRING::from(js);
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, result| {
+            if hr.is_ok() {
+                push_event(
+                    &events,
+                    hwnd,
+                    WebViewEvent::ScriptResult {
+                        tab_id,
+                        tag,
+                        json_result: result,
+                    },
+                );
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = tc.webview.ExecuteScript(&script_w, &handler);
+        }
+    }
+
+    pub fn pause_download(&self, id: u64) {
+        if let Some(op) = self.downloads.borrow().get(&id) {
+            unsafe {
+                let _ = op.Pause();
+            }
+        }
+    }
+
+    pub fn resume_download(&self, id: u64) {
+        if let Some(op) = self.downloads.borrow().get(&id) {
+            unsafe {
+                let _ = op.Resume();
+            }
+        }
+    }
+
+    pub fn cancel_download(&self, id: u64) {
+        if let Some(op) = self.downloads.borrow().get(&id) {
+            unsafe {
+                let _ = op.Cancel();
+            }
+        }
+    }
+
+    pub fn load_extension_now(&mut self, path: &str) {
+        let key = crate::extensions::normalize_path_key(path);
+        if !self.startup_extensions.iter().any(|p| crate::extensions::normalize_path_key(p) == key) {
+            self.startup_extensions.push(path.to_string());
+        }
+        if !self.extensions_enabled {
+            return;
+        }
+        let map = self.controllers.borrow();
+        let Some(tc) = map.values().find(|c| !c.is_private) else {
+            return;
+        };
+        load_extension_on_webview(&tc.webview, path, self.hwnd, &self.events, &self.loaded_extensions);
+    }
+
+    pub fn set_extension_enabled(&mut self, path: &str, enabled: bool) {
+        let key = crate::extensions::normalize_path_key(path);
+        if enabled {
+            if !self.startup_extensions.iter().any(|p| crate::extensions::normalize_path_key(p) == key) {
+                self.startup_extensions.push(path.to_string());
+            }
+        } else {
+            self.startup_extensions.retain(|p| crate::extensions::normalize_path_key(p) != key);
+        }
+        let existing = self.loaded_extensions.borrow().get(&key).cloned();
+        if let Some(ext) = existing {
+            let cb = BrowserExtensionEnableCompletedHandler::create(Box::new(|_hr| Ok(())));
+            unsafe {
+                let _ = ext.Enable(enabled, &cb);
+            }
+        } else if enabled {
+            self.load_extension_now(path);
+        }
+    }
+
+    pub fn remove_extension_live(&mut self, path: &str) {
+        let key = crate::extensions::normalize_path_key(path);
+        self.startup_extensions.retain(|p| crate::extensions::normalize_path_key(p) != key);
+        if let Some(ext) = self.loaded_extensions.borrow_mut().remove(&key) {
+            let cb = BrowserExtensionRemoveCompletedHandler::create(Box::new(|_hr| Ok(())));
+            unsafe {
+                let _ = ext.Remove(&cb);
+            }
+        }
+    }
+
+    pub fn reload_extension_live(&mut self, path: &str) {
+        let key = crate::extensions::normalize_path_key(path);
+        if !self.extensions_enabled {
+            return;
+        }
+        let webview_opt = self
+            .controllers
+            .borrow()
+            .values()
+            .find(|c| !c.is_private)
+            .map(|c| c.webview.clone());
+        let Some(webview) = webview_opt else {
+            if !self.startup_extensions.iter().any(|p| crate::extensions::normalize_path_key(p) == key) {
+                self.startup_extensions.push(path.to_string());
+            }
+            return;
+        };
+        if let Some(ext) = self.loaded_extensions.borrow_mut().remove(&key) {
+            let path_owned = path.to_string();
+            let hwnd = self.hwnd;
+            let events = Rc::clone(&self.events);
+            let loaded_map = Rc::clone(&self.loaded_extensions);
+            let cb = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_hr| {
+                load_extension_on_webview(&webview, &path_owned, hwnd, &events, &loaded_map);
+                Ok(())
+            }));
+            unsafe {
+                let _ = ext.Remove(&cb);
+            }
+        } else {
+            load_extension_on_webview(&webview, path, self.hwnd, &self.events, &self.loaded_extensions);
+        }
+    }
+
+    pub fn close_tab(&mut self, tab_id: u64) {
+        self.pending.remove(&tab_id);
+        self.creating.borrow_mut().remove(&tab_id);
+        if *self.active_visible_tab.borrow() == Some(tab_id) {
+            *self.active_visible_tab.borrow_mut() = None;
+        }
+        if let Some(tc) = self.controllers.borrow_mut().remove(&tab_id) {
+            unsafe {
+                let _ = tc.controller.Close();
+            }
+        }
+    }
+
+    pub fn has_controller(&self, tab_id: u64) -> bool {
+        self.controllers.borrow().contains_key(&tab_id)
+    }
+
+    pub fn close_all(&mut self) {
+        self.close_extension_popup();
+        self.pending.clear();
+        self.downloads.borrow_mut().clear();
+        let drained: Vec<TabController> = self
+            .controllers
+            .borrow_mut()
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for tc in drained {
+            unsafe {
+                let _ = tc.controller.Close();
+            }
+        }
+    }
+
+    pub fn open_extension_popup(&mut self, popup_hwnd: HWND, url: &str, bounds: RECT) {
+        self.close_extension_popup();
+        if self.env_normal.borrow().is_some() {
+            self.create_ext_popup_controller(popup_hwnd, url, bounds);
+        } else {
+            self.pending_ext_popup = Some(PendingExtPopup {
+                hwnd: popup_hwnd,
+                url: url.to_string(),
+                bounds,
+            });
+            self.ensure_env(false);
+        }
+    }
+
+    pub fn navigate_extension_popup(&self, url: &str) {
+        if url.is_empty() {
+            return;
+        }
+        if let Some((_, ref wv)) = *self.ext_popup_controller.borrow() {
+            let wide = HSTRING::from(url);
+            unsafe {
+                let _ = wv.Navigate(&wide);
+            }
+        }
+    }
+
+    pub fn resize_extension_popup(&mut self, bounds: RECT) {
+        if let Some((ref ctrl, _)) = *self.ext_popup_controller.borrow() {
+            unsafe {
+                let _ = ctrl.SetBounds(bounds);
+            }
+        }
+        if let Some(ref mut p) = self.pending_ext_popup {
+            p.bounds = bounds;
+        }
+    }
+
+    pub fn close_extension_popup(&mut self) {
+        self.pending_ext_popup = None;
+        *self.ext_popup_creating.borrow_mut() = false;
+        let existing = self.ext_popup_controller.borrow_mut().take();
+        if let Some((ctrl, _)) = existing {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+        }
+    }
+
+    fn create_ext_popup_controller(&mut self, popup_hwnd: HWND, url: &str, bounds: RECT) {
+        let Some(env) = self.env_normal.borrow().clone() else {
+            return;
+        };
+        *self.ext_popup_creating.borrow_mut() = true;
+        let owner_hwnd = self.hwnd;
+        let events = Rc::clone(&self.events);
+        let popup_ctrl_slot = Rc::clone(&self.ext_popup_controller);
+        let creating_flag = Rc::clone(&self.ext_popup_creating);
+        let bg_color = self.bg_color;
+        let motion_prefs = Rc::clone(&self.motion_prefs);
+        let extensions_enabled = self.extensions_enabled;
+        let extensions_loaded = Rc::clone(&self.extensions_loaded);
+        let loaded_extensions = Rc::clone(&self.loaded_extensions);
+        let startup_exts = self.startup_extensions.clone();
+        let initial_url = url.to_string();
+
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |hr, ctrl_opt| {
+                if !*creating_flag.borrow() {
+                    if let Some(ctrl) = ctrl_opt {
+                        unsafe {
+                            let _ = ctrl.Close();
+                        }
+                    }
+                    return Ok(());
+                }
+                *creating_flag.borrow_mut() = false;
+                if hr.is_err() {
+                    return Ok(());
+                }
+                let Some(controller) = ctrl_opt else {
+                    return Ok(());
+                };
+                let webview = unsafe { controller.CoreWebView2()? };
+
+                unsafe {
+                    if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+                        let _ = c2.SetDefaultBackgroundColor(bg_color);
+                    }
+                    let _ = controller.SetBounds(bounds);
+                    let _ = controller.SetIsVisible(true);
+                    let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+
+                let (fs, rm) = *motion_prefs.borrow();
+                apply_motion_cdp(&webview, fs, rm);
+
+                // Pastikan ekstensi aktif walau belum ada tab web yang dibuka
+                if extensions_enabled && !*extensions_loaded.borrow() {
+                    *extensions_loaded.borrow_mut() = true;
+                    for ext_path in &startup_exts {
+                        load_extension_on_webview(
+                            &webview,
+                            ext_path,
+                            owner_hwnd,
+                            &events,
+                            &loaded_extensions,
+                        );
+                    }
+                }
+
+                let mut token = 0i64;
+                // Escape inside extension popup closes it cleanly
+                {
+                    let ev = Rc::clone(&events);
+                    let h: ICoreWebView2AcceleratorKeyPressedEventHandler =
+                        AcceleratorKeyPressedEventHandler::create(Box::new(move |_s, args| {
+                            let Some(args) = args else { return Ok(()) };
+                            let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+                            let mut vk = 0u32;
+                            unsafe {
+                                if args.KeyEventKind(&mut kind).is_ok()
+                                    && (kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                                        || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN)
+                                    && args.VirtualKey(&mut vk).is_ok()
+                                    && vk == 0x1B
+                                {
+                                    let _ = args.SetHandled(true);
+                                    push_event(&ev, owner_hwnd, WebViewEvent::ExtPopupCloseRequested);
+                                }
+                            }
+                            Ok(())
+                        }));
+                    unsafe {
+                        let _ = controller.add_AcceleratorKeyPressed(&h, &mut token);
+                    }
+                }
+
+                // External links (e.g. Web Vault) open in a new browser tab & close popup
+                {
+                    let ev = Rc::clone(&events);
+                    let h: ICoreWebView2NewWindowRequestedEventHandler =
+                        NewWindowRequestedEventHandler::create(Box::new(move |_s, args| {
+                            let Some(args) = args else { return Ok(()) };
+                            let mut uri = PWSTR::null();
+                            unsafe {
+                                let _ = args.SetHandled(true);
+                                if args.Uri(&mut uri).is_ok() {
+                                    let u = pwstr_to_string(uri);
+                                    if !u.is_empty() {
+                                        push_event(
+                                            &ev,
+                                            owner_hwnd,
+                                            WebViewEvent::NewTabRequested {
+                                                url: u,
+                                                is_private: false,
+                                            },
+                                        );
+                                        push_event(&ev, owner_hwnd, WebViewEvent::ExtPopupCloseRequested);
+                                    }
+                                }
+                            }
+                            Ok(())
+                        }));
+                    unsafe {
+                        let _ = webview.add_NewWindowRequested(&h, &mut token);
+                    }
+                }
+
+                // Auto-measure rendered popup dimensions after navigation finishes
+                {
+                    let ev = Rc::clone(&events);
+                    let h = NavigationCompletedEventHandler::create(Box::new(move |sender, _args| {
+                        let Some(wv) = sender else { return Ok(()) };
+                        let ev_cb = Rc::clone(&ev);
+                        let js = w!("JSON.stringify([Math.ceil(Math.max(document.body ? document.body.getBoundingClientRect().width : 0, document.body ? document.body.scrollWidth : 0)), Math.ceil(Math.max(document.body ? document.body.getBoundingClientRect().height : 0, document.body ? document.body.scrollHeight : 0))])");
+                        let cb = ExecuteScriptCompletedHandler::create(Box::new(move |hr, res| {
+                            if hr.is_ok() {
+                                if let Ok(inner) = serde_json::from_str::<String>(&res) {
+                                    if let Ok(arr) = serde_json::from_str::<Vec<f64>>(&inner) {
+                                        if arr.len() == 2 && arr[0] > 20.0 && arr[1] > 20.0 {
+                                            push_event(
+                                                &ev_cb,
+                                                owner_hwnd,
+                                                WebViewEvent::ExtPopupMeasured {
+                                                    width: arr[0].round() as i32,
+                                                    height: arr[1].round() as i32,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        }));
+                        unsafe {
+                            let _ = wv.ExecuteScript(js, &cb);
+                        }
+                        Ok(())
+                    }));
+                    unsafe {
+                        let _ = webview.add_NavigationCompleted(&h, &mut token);
+                    }
+                }
+
+                if !initial_url.is_empty() {
+                    let wide = HSTRING::from(&initial_url);
+                    unsafe {
+                        let _ = webview.Navigate(&wide);
+                    }
+                }
+
+                *popup_ctrl_slot.borrow_mut() = Some((controller, webview));
+                Ok(())
+            },
+        ));
+
+        let res = unsafe { env.CreateCoreWebView2Controller(popup_hwnd, &handler) };
+        if res.is_err() {
+            *self.ext_popup_creating.borrow_mut() = false;
+        }
+    }
+
+    fn ensure_env(&mut self, is_private: bool) {
+        if is_private {
+            if self.env_private_init {
+                return;
+            }
+            self.env_private_init = true;
+        } else {
+            if self.env_normal_init {
+                return;
+            }
+            self.env_normal_init = true;
+        }
+
+        let data_dir = match self.storage.ensure_webview_dir(is_private) {
+            Ok(p) => p,
+            Err(e) => {
+                push_event(
+                    &self.events,
+                    self.hwnd,
+                    WebViewEvent::EnvFailed {
+                        is_private,
+                        message: format!("Failed to create WebView2 profile folder: {e}"),
+                    },
+                );
+                return;
+            }
+        };
+
+        let opts = CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            opts.set_enable_tracking_prevention(true);
+            opts.set_are_browser_extensions_enabled(self.extensions_enabled && !is_private);
+            if !self.language.is_empty() {
+                let locale = crate::i18n::Lang::from_code(&self.language).webview_locale();
+                opts.set_language(locale.to_string());
+            }
+            let mut args = Vec::new();
+            let tmp_cfg = AppConfig {
+                doh_provider: self.doh_provider.clone(),
+                custom_doh_url: self.custom_doh_url.clone(),
+                ..Default::default()
+            };
+            if let Some(template) = doh_template_for_config(&tmp_cfg) {
+                args.push(format!(
+                    "--dns-over-https-mode=secure --dns-over-https-templates=\"{template}\""
+                ));
+            }
+            if !self.hardware_acceleration {
+                args.push("--disable-gpu".to_string());
+            }
+            if !args.is_empty() {
+                opts.set_additional_browser_arguments(args.join(" "));
+            }
+        }
+        let opts_iface: ICoreWebView2EnvironmentOptions = opts.into();
+
+        let dir_wide = HSTRING::from(data_dir.as_os_str());
+        let env_slot = if is_private {
+            Rc::clone(&self.env_private)
+        } else {
+            Rc::clone(&self.env_normal)
+        };
+        let events = Rc::clone(&self.events);
+        let hwnd = self.hwnd;
+
+        let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+            move |hr, env_opt| {
+                if let Err(err) = hr {
+                    push_event(
+                        &events,
+                        hwnd,
+                        WebViewEvent::EnvFailed {
+                            is_private,
+                            message: format!("WebView2 initialization failed: {err}"),
+                        },
+                    );
+                    return Ok(());
+                }
+                if let Some(env) = env_opt {
+                    *env_slot.borrow_mut() = Some(env);
+                    push_event(&events, hwnd, WebViewEvent::EnvReady { is_private });
+                } else {
+                    push_event(
+                        &events,
+                        hwnd,
+                        WebViewEvent::EnvFailed {
+                            is_private,
+                            message: "WebView2 Runtime returned an empty environment.".to_string(),
+                        },
+                    );
+                }
+                Ok(())
+            },
+        ));
+
+        let res = unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(None, &dir_wide, &opts_iface, &handler)
+        };
+        if let Err(err) = res {
+            push_event(
+                &self.events,
+                self.hwnd,
+                WebViewEvent::EnvFailed {
+                    is_private,
+                    message: format!("WebView2 Runtime not available: {err}"),
+                },
+            );
+        }
+    }
+
+    fn create_controller(
+        &mut self,
+        tab_id: u64,
+        url: &str,
+        is_private: bool,
+        bounds: RECT,
+    ) {
+        let env_opt = if is_private {
+            self.env_private.borrow().clone()
+        } else {
+            self.env_normal.borrow().clone()
+        };
+        let Some(env) = env_opt else { return };
+
+        self.creating.borrow_mut().insert(tab_id, true);
+        let hwnd = self.hwnd;
+        let events = Rc::clone(&self.events);
+        let blocker = Rc::clone(&self.blocker);
+        let controllers = Rc::clone(&self.controllers);
+        let downloads = Rc::clone(&self.downloads);
+        let next_download_id = Rc::clone(&self.next_download_id);
+        let creating = Rc::clone(&self.creating);
+        let active_visible_tab = Rc::clone(&self.active_visible_tab);
+        let latest_bounds = Rc::clone(&self.latest_bounds);
+        let env_for_block = env.clone();
+        let initial_url = url.to_string();
+        let bg_color = self.bg_color;
+        let cosmetic_enabled = self.cosmetic_enabled;
+        let darken_websites = self.darken_websites;
+        let motion_prefs = Rc::clone(&self.motion_prefs);
+        let dl_folder = self.download_folder.clone();
+        let extensions_enabled = self.extensions_enabled;
+        let extensions_loaded = Rc::clone(&self.extensions_loaded);
+        let loaded_extensions = Rc::clone(&self.loaded_extensions);
+        let startup_exts = self.startup_extensions.clone();
+
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |hr, ctrl_opt| {
+                if creating.borrow_mut().remove(&tab_id).is_none() {
+                    if let Some(ctrl) = ctrl_opt {
+                        unsafe {
+                            let _ = ctrl.Close();
+                        }
+                    }
+                    return Ok(());
+                }
+
+                if let Err(err) = hr {
+                    push_event(
+                        &events,
+                        hwnd,
+                        WebViewEvent::EnvFailed {
+                            is_private,
+                            message: format!("Failed to create WebView2 tab: {err}"),
+                        },
+                    );
+                    return Ok(());
+                }
+
+                let Some(controller) = ctrl_opt else {
+                    return Ok(());
+                };
+
+                let webview = unsafe { controller.CoreWebView2()? };
+
+                let should_be_visible = should_show_tab(*active_visible_tab.borrow(), tab_id);
+                unsafe {
+                    if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+                        let _ = c2.SetDefaultBackgroundColor(bg_color);
+                    }
+                    if should_be_visible {
+                        for (&other_id, other_tc) in controllers.borrow().iter() {
+                            if other_id != tab_id {
+                                let _ = other_tc.controller.SetIsVisible(false);
+                            }
+                        }
+                    }
+                    let cur_bounds = *latest_bounds.borrow();
+                    let apply_bounds = if cur_bounds.right > cur_bounds.left && cur_bounds.bottom > cur_bounds.top {
+                        cur_bounds
+                    } else {
+                        bounds
+                    };
+                    let _ = controller.SetBounds(apply_bounds);
+                    let _ = controller.SetIsVisible(should_be_visible);
+                }
+
+                // Inject clean-room cosmetic & video ad shield script
+                if cosmetic_enabled && blocker.borrow().enabled {
+                    let js_w = HSTRING::from(COSMETIC_JS);
+                    let noop =
+                        AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                            |_hr, _id| Ok(()),
+                        ));
+                    unsafe {
+                        let _ = webview.AddScriptToExecuteOnDocumentCreated(&js_w, &noop);
+                    }
+                }
+
+                if darken_websites {
+                    let js_w = HSTRING::from(DARKEN_CSS_JS);
+                    let noop = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_hr, _id| Ok(())));
+                    unsafe { let _ = webview.AddScriptToExecuteOnDocumentCreated(&js_w, &noop); }
+                }
+
+                // Built-in Firefox-style JSON pretty-print viewer
+                {
+                    let js_w = HSTRING::from(JSON_VIEWER_JS);
+                    let noop = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_hr, _id| Ok(())));
+                    unsafe { let _ = webview.AddScriptToExecuteOnDocumentCreated(&js_w, &noop); }
+                }
+
+                // Chrome Web Store install helper (routes Add to Chrome through native CRX installer)
+                {
+                    let js_w = HSTRING::from(CWS_HELPER_JS);
+                    let noop = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_hr, _id| Ok(())));
+                    unsafe { let _ = webview.AddScriptToExecuteOnDocumentCreated(&js_w, &noop); }
+                }
+
+                // Load enabled browser extensions once for normal profile
+                if !is_private && extensions_enabled && !*extensions_loaded.borrow() {
+                    *extensions_loaded.borrow_mut() = true;
+                    for ext_path in &startup_exts {
+                        load_extension_on_webview(&webview, ext_path, hwnd, &events, &loaded_extensions);
+                    }
+                }
+
+                let (fs, rm) = *motion_prefs.borrow();
+                apply_motion_cdp(&webview, fs, rm);
+
+                attach_handlers(
+                    hwnd,
+                    tab_id,
+                    is_private,
+                    &controller,
+                    &webview,
+                    &env_for_block,
+                    &blocker,
+                    &downloads,
+                    &next_download_id,
+                    &dl_folder,
+                    &motion_prefs,
+                    &events,
+                );
+
+                let wide_url = HSTRING::from(&initial_url);
+                unsafe {
+                    let _ = webview.Navigate(&wide_url);
+                }
+
+                controllers.borrow_mut().insert(
+                    tab_id,
+                    TabController {
+                        controller,
+                        webview,
+                        is_private,
+                    },
+                );
+
+                Ok(())
+            },
+        ));
+
+        let res = unsafe {
+            if is_private {
+                if let Ok(env10) = env.cast::<ICoreWebView2Environment10>() {
+                    if let Ok(opts) = env10.CreateCoreWebView2ControllerOptions() {
+                        let _ = opts.SetIsInPrivateModeEnabled(true);
+                        env10.CreateCoreWebView2ControllerWithOptions(hwnd, &opts, &handler)
+                    } else {
+                        env.CreateCoreWebView2Controller(hwnd, &handler)
+                    }
+                } else {
+                    env.CreateCoreWebView2Controller(hwnd, &handler)
+                }
+            } else {
+                env.CreateCoreWebView2Controller(hwnd, &handler)
+            }
+        };
+
+        if let Err(err) = res {
+            self.creating.borrow_mut().remove(&tab_id);
+            push_event(
+                &self.events,
+                self.hwnd,
+                WebViewEvent::EnvFailed {
+                    is_private,
+                    message: format!("Failed to launch WebView2 controller: {err}"),
+                },
+            );
+        }
+    }
+}
+
+fn load_extension_on_webview(
+    webview: &ICoreWebView2,
+    path: &str,
+    hwnd: HWND,
+    events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
+    loaded_extensions: &Rc<RefCell<HashMap<String, ICoreWebView2BrowserExtension>>>,
+) {
+    if !Path::new(path).exists() {
+        return;
+    }
+    if let Ok(wv13) = webview.cast::<ICoreWebView2_13>() {
+        unsafe {
+            if let Ok(profile) = wv13.Profile() {
+                if let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() {
+                    let folder = HSTRING::from(path);
+                    let path_owned = path.to_string();
+                    let key = crate::extensions::normalize_path_key(path);
+                    let ev_clone = Rc::clone(events);
+                    let map_clone = Rc::clone(loaded_extensions);
+                    let cb = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
+                        move |hr, ext_opt| {
+                            if hr.is_ok() {
+                                if let Some(ext) = ext_opt {
+                                    let mut id_pw = PWSTR::null();
+                                    let runtime_id = if ext.Id(&mut id_pw).is_ok() {
+                                        pwstr_to_string(id_pw)
+                                    } else {
+                                        String::new()
+                                    };
+                                    map_clone.borrow_mut().insert(key.clone(), ext);
+                                    if !runtime_id.is_empty() {
+                                        push_event(
+                                            &ev_clone,
+                                            hwnd,
+                                            WebViewEvent::ExtensionLoaded {
+                                                path: path_owned.clone(),
+                                                runtime_id,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let _ = p7.AddBrowserExtension(&folder, &cb);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_handlers(
+    hwnd: HWND,
+    tab_id: u64,
+    is_private: bool,
+    controller: &ICoreWebView2Controller,
+    webview: &ICoreWebView2,
+    env: &ICoreWebView2Environment,
+    blocker: &Rc<RefCell<Blocker>>,
+    downloads: &Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
+    next_download_id: &Rc<RefCell<u64>>,
+    download_folder: &str,
+    motion_prefs: &Rc<RefCell<(bool, bool)>>,
+    events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
+) {
+    let mut token = 0i64;
+
+    // NavigationStarting
+    {
+        let events = Rc::clone(events);
+        let h = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut uri = PWSTR::null();
+            unsafe {
+                if args.Uri(&mut uri).is_ok() {
+                    let url = pwstr_to_string(uri);
+                    push_event(&events, hwnd, WebViewEvent::NavigationStarting { tab_id, url });
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_NavigationStarting(&h, &mut token);
+        }
+    }
+
+    // NavigationCompleted
+    {
+        let events = Rc::clone(events);
+        let motion_prefs = Rc::clone(motion_prefs);
+        let h = NavigationCompletedEventHandler::create(Box::new(move |sender, _args| {
+            let (mut back, mut fwd) = (false, false);
+            if let Some(wv) = sender {
+                let (fs, rm) = *motion_prefs.borrow();
+                apply_motion_cdp(&wv, fs, rm);
+                request_favicon(&wv, hwnd, tab_id, &events);
+                unsafe {
+                    let mut b = windows::core::BOOL(0);
+                    if wv.CanGoBack(&mut b).is_ok() {
+                        back = b.as_bool();
+                    }
+                    let mut f = windows::core::BOOL(0);
+                    if wv.CanGoForward(&mut f).is_ok() {
+                        fwd = f.as_bool();
+                    }
+                }
+            }
+            push_event(
+                &events,
+                hwnd,
+                WebViewEvent::NavigationCompleted {
+                    tab_id,
+                    can_go_back: back,
+                    can_go_forward: fwd,
+                },
+            );
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_NavigationCompleted(&h, &mut token);
+        }
+    }
+
+    // FaviconChanged (ICoreWebView2_15) -> fetch real PNG favicon
+    if let Ok(wv15) = webview.cast::<ICoreWebView2_15>() {
+        let events = Rc::clone(events);
+        let h = FaviconChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(wv) = sender {
+                request_favicon(&wv, hwnd, tab_id, &events);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv15.add_FaviconChanged(&h, &mut token);
+        }
+    }
+
+    // SourceChanged
+    {
+        let events = Rc::clone(events);
+        let h = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(wv) = sender {
+                let mut uri = PWSTR::null();
+                unsafe {
+                    if wv.Source(&mut uri).is_ok() {
+                        let url = pwstr_to_string(uri);
+                        push_event(&events, hwnd, WebViewEvent::SourceChanged { tab_id, url });
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_SourceChanged(&h, &mut token);
+        }
+    }
+
+    // DocumentTitleChanged
+    {
+        let events = Rc::clone(events);
+        let h = DocumentTitleChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(wv) = sender {
+                let mut title = PWSTR::null();
+                unsafe {
+                    if wv.DocumentTitle(&mut title).is_ok() {
+                        let title = pwstr_to_string(title);
+                        push_event(&events, hwnd, WebViewEvent::TitleChanged { tab_id, title });
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_DocumentTitleChanged(&h, &mut token);
+        }
+    }
+
+    // HistoryChanged
+    {
+        let events = Rc::clone(events);
+        let h = HistoryChangedEventHandler::create(Box::new(move |sender, _args| {
+            let (mut back, mut fwd) = (false, false);
+            if let Some(wv) = sender {
+                unsafe {
+                    let mut b = windows::core::BOOL(0);
+                    if wv.CanGoBack(&mut b).is_ok() {
+                        back = b.as_bool();
+                    }
+                    let mut f = windows::core::BOOL(0);
+                    if wv.CanGoForward(&mut f).is_ok() {
+                        fwd = f.as_bool();
+                    }
+                }
+            }
+            push_event(
+                &events,
+                hwnd,
+                WebViewEvent::HistoryChanged {
+                    tab_id,
+                    can_go_back: back,
+                    can_go_forward: fwd,
+                },
+            );
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_HistoryChanged(&h, &mut token);
+        }
+    }
+
+    // NewWindowRequested -> open as new tab
+    {
+        let events = Rc::clone(events);
+        let h: ICoreWebView2NewWindowRequestedEventHandler =
+            NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut uri = PWSTR::null();
+                unsafe {
+                    let _ = args.SetHandled(true);
+                    if args.Uri(&mut uri).is_ok() {
+                        let url = pwstr_to_string(uri);
+                        if !url.is_empty() {
+                            push_event(
+                                &events,
+                                hwnd,
+                                WebViewEvent::NewTabRequested { url, is_private },
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        unsafe {
+            let _ = webview.add_NewWindowRequested(&h, &mut token);
+        }
+    }
+
+    // Audio playback state (ICoreWebView2_8)
+    if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
+        let events = Rc::clone(events);
+        let h = IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(wv) = sender {
+                if let Ok(w8) = wv.cast::<ICoreWebView2_8>() {
+                    unsafe {
+                        let mut playing = windows::core::BOOL(0);
+                        let mut muted = windows::core::BOOL(0);
+                        let _ = w8.IsDocumentPlayingAudio(&mut playing);
+                        let _ = w8.IsMuted(&mut muted);
+                        push_event(
+                            &events,
+                            hwnd,
+                            WebViewEvent::AudioStateChanged {
+                                tab_id,
+                                playing: playing.as_bool(),
+                                muted: muted.as_bool(),
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv8.add_IsDocumentPlayingAudioChanged(&h, &mut token);
+        }
+    }
+
+    // Download manager hook (ICoreWebView2_4)
+    if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
+        let events = Rc::clone(events);
+        let downloads = Rc::clone(downloads);
+        let next_download_id = Rc::clone(next_download_id);
+        let dl_dir = download_folder.to_string();
+        let h = DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let _ = args.SetHandled(true);
+                let mut orig_str = String::new();
+                let mut orig_path = PWSTR::null();
+                if args.ResultFilePath(&mut orig_path).is_ok() {
+                    orig_str = pwstr_to_string(orig_path);
+                }
+                let Ok(op) = args.DownloadOperation() else {
+                    return Ok(());
+                };
+                let mut dl_uri = String::new();
+                let mut uri_pw = PWSTR::null();
+                if op.Uri(&mut uri_pw).is_ok() {
+                    dl_uri = pwstr_to_string(uri_pw);
+                }
+                let dl_uri_l = dl_uri.to_ascii_lowercase();
+                let is_crx_dl = dl_uri_l.contains("clients2.google.com/service/update2/crx")
+                    || dl_uri_l.contains("clients2.googleusercontent.com/crx/")
+                    || dl_uri_l.contains("edge.microsoft.com/extensionwebstorebase/")
+                    || orig_str.to_ascii_lowercase().ends_with(".crx");
+                if is_crx_dl {
+                    let decoded = dl_uri
+                        .replace("%3D", "=")
+                        .replace("%3d", "=")
+                        .replace("%26", "&");
+                    let ext_id = crate::extensions::extract_extension_id(&decoded)
+                        .or_else(|| {
+                            Path::new(&orig_str)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .and_then(crate::extensions::extract_extension_id)
+                        });
+                    if let Some(eid) = ext_id {
+                        let _ = args.SetCancel(true);
+                        push_event(
+                            &events,
+                            hwnd,
+                            WebViewEvent::InstallStoreExtension {
+                                tab_id,
+                                ext_id: eid,
+                            },
+                        );
+                        return Ok(());
+                    }
+                }
+                if !dl_dir.is_empty() && !orig_str.is_empty() {
+                    if let Some(fname) = Path::new(&orig_str).file_name() {
+                        let _ = std::fs::create_dir_all(&dl_dir);
+                        let target = Path::new(&dl_dir).join(fname);
+                        let target_w = HSTRING::from(target.as_os_str());
+                        let _ = args.SetResultFilePath(&target_w);
+                    }
+                }
+                let dl_id = {
+                    let mut n = next_download_id.borrow_mut();
+                    let id = *n;
+                    *n += 1;
+                    id
+                };
+                downloads.borrow_mut().insert(dl_id, op.clone());
+
+                emit_download_update(hwnd, dl_id, &op, &events);
+
+                let ev_bytes = Rc::clone(&events);
+                let bh = BytesReceivedChangedEventHandler::create(Box::new(move |s, _a| {
+                    if let Some(op_s) = s {
+                        emit_download_update(hwnd, dl_id, &op_s, &ev_bytes);
+                    }
+                    Ok(())
+                }));
+                let mut t1 = 0i64;
+                let _ = op.add_BytesReceivedChanged(&bh, &mut t1);
+
+                let ev_state = Rc::clone(&events);
+                let sh = StateChangedEventHandler::create(Box::new(move |s, _a| {
+                    if let Some(op_s) = s {
+                        emit_download_update(hwnd, dl_id, &op_s, &ev_state);
+                    }
+                    Ok(())
+                }));
+                let mut t2 = 0i64;
+                let _ = op.add_StateChanged(&sh, &mut t2);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv4.add_DownloadStarting(&h, &mut token);
+        }
+    }
+
+    // Custom Context Menu hook (ICoreWebView2_11) — menggantikan menu klik kanan bawaan WebView2
+    if let Ok(wv11) = webview.cast::<ICoreWebView2_11>() {
+        let events = Rc::clone(events);
+        let h = ContextMenuRequestedEventHandler::create(Box::new(move |sender, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let _ = args.SetHandled(true);
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+
+                let mut link_url = None;
+                let mut img_url = None;
+                let mut selection = None;
+                let mut is_editable = false;
+                let mut page_url = String::new();
+
+                if let Ok(target) = args.ContextMenuTarget() {
+                    let mut has_link = windows::core::BOOL(0);
+                    if target.HasLinkUri(&mut has_link).is_ok() && has_link.as_bool() {
+                        let mut pw = PWSTR::null();
+                        if target.LinkUri(&mut pw).is_ok() {
+                            let s = pwstr_to_string(pw);
+                            if !s.is_empty() {
+                                link_url = Some(s);
+                            }
+                        }
+                    }
+
+                    let mut kind = COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND(0);
+                    let mut has_src = windows::core::BOOL(0);
+                    if target.Kind(&mut kind).is_ok()
+                        && kind == COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE
+                        && target.HasSourceUri(&mut has_src).is_ok()
+                        && has_src.as_bool()
+                    {
+                        let mut pw = PWSTR::null();
+                        if target.SourceUri(&mut pw).is_ok() {
+                            let s = pwstr_to_string(pw);
+                            if !s.is_empty() {
+                                img_url = Some(s);
+                            }
+                        }
+                    }
+
+                    let mut has_sel = windows::core::BOOL(0);
+                    if target.HasSelection(&mut has_sel).is_ok() && has_sel.as_bool() {
+                        let mut pw = PWSTR::null();
+                        if target.SelectionText(&mut pw).is_ok() {
+                            let s = pwstr_to_string(pw).trim().to_string();
+                            if !s.is_empty() {
+                                selection = Some(s);
+                            }
+                        }
+                    }
+
+                    let mut ed = windows::core::BOOL(0);
+                    if target.IsEditable(&mut ed).is_ok() {
+                        is_editable = ed.as_bool();
+                    }
+
+                    let mut page_pw = PWSTR::null();
+                    if target.PageUri(&mut page_pw).is_ok() {
+                        page_url = pwstr_to_string(page_pw);
+                    }
+                }
+
+                if page_url.is_empty() {
+                    if let Some(wv) = sender {
+                        let mut uri = PWSTR::null();
+                        if wv.Source(&mut uri).is_ok() {
+                            page_url = pwstr_to_string(uri);
+                        }
+                    }
+                }
+
+                push_event(
+                    &events,
+                    hwnd,
+                    WebViewEvent::ContextMenuRequested {
+                        tab_id,
+                        screen_x: pt.x,
+                        screen_y: pt.y,
+                        link_url,
+                        img_url,
+                        selection,
+                        is_editable,
+                        page_url,
+                    },
+                );
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = wv11.add_ContextMenuRequested(&h, &mut token);
+        }
+    }
+
+    // Chrome Web Store helper bridge (strictly scoped to CWS origins)
+    {
+        let events = Rc::clone(events);
+        let h = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let mut src_pw = PWSTR::null();
+                let src = if args.Source(&mut src_pw).is_ok() {
+                    pwstr_to_string(src_pw).to_ascii_lowercase()
+                } else {
+                    String::new()
+                };
+                let trusted_cws = src.starts_with("https://chromewebstore.google.com/")
+                    || src.starts_with("https://chrome.google.com/webstore");
+                if !trusted_cws {
+                    return Ok(());
+                }
+                let mut msg_pw = PWSTR::null();
+                let msg = if args.TryGetWebMessageAsString(&mut msg_pw).is_ok() {
+                    pwstr_to_string(msg_pw)
+                } else if args.WebMessageAsJson(&mut msg_pw).is_ok() {
+                    pwstr_to_string(msg_pw)
+                } else {
+                    String::new()
+                };
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("kryon_install_cws") {
+                        if let Some(raw_id) = val.get("id").and_then(|v| v.as_str()) {
+                            if let Some(ext_id) = crate::extensions::extract_extension_id(raw_id) {
+                                push_event(
+                                    &events,
+                                    hwnd,
+                                    WebViewEvent::InstallStoreExtension { tab_id, ext_id },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_WebMessageReceived(&h, &mut token);
+        }
+    }
+
+    // Ad & Tracker request filter
+    unsafe {
+        let _ =
+            webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    }
+    {
+        let events = Rc::clone(events);
+        let blocker = Rc::clone(blocker);
+        let env_clone = env.clone();
+        let h: ICoreWebView2WebResourceRequestedEventHandler =
+            WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else { return Ok(()) };
+                let should_block = unsafe {
+                    if let Ok(req) = args.Request() {
+                        let mut uri = PWSTR::null();
+                        if req.Uri(&mut uri).is_ok() {
+                            let url = pwstr_to_string(uri);
+                            blocker.borrow().should_block(&url)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if should_block {
+                    unsafe {
+                        if let Ok(resp) =
+                            env_clone.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))
+                        {
+                            let _ = args.SetResponse(&resp);
+                            push_event(&events, hwnd, WebViewEvent::AdBlocked { tab_id });
+                        }
+                    }
+                }
+                Ok(())
+            }));
+        unsafe {
+            let _ = webview.add_WebResourceRequested(&h, &mut token);
+        }
+    }
+
+    // Browser keyboard shortcut forwarding
+    {
+        let events = Rc::clone(events);
+        let h: ICoreWebView2AcceleratorKeyPressedEventHandler =
+            AcceleratorKeyPressedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+                let mut vk = 0u32;
+                unsafe {
+                    if args.KeyEventKind(&mut kind).is_err() {
+                        return Ok(());
+                    }
+                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    {
+                        return Ok(());
+                    }
+                    if args.VirtualKey(&mut vk).is_err() {
+                        return Ok(());
+                    }
+                    let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+
+                    if is_browser_shortcut(vk, ctrl, shift, alt) {
+                        let _ = args.SetHandled(true);
+                        push_event(
+                            &events,
+                            hwnd,
+                            WebViewEvent::AcceleratorKey {
+                                vk,
+                                ctrl,
+                                shift,
+                                alt,
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            }));
+        unsafe {
+            let _ = controller.add_AcceleratorKeyPressed(&h, &mut token);
+        }
+    }
+}
+
+pub fn is_browser_shortcut(vk: u32, ctrl: bool, _shift: bool, alt: bool) -> bool {
+    const VK_F5: u32 = 0x74;
+    const VK_F12: u32 = 0x7B;
+    const VK_TAB: u32 = 0x09;
+    const VK_LEFT: u32 = 0x25;
+    const VK_RIGHT: u32 = 0x27;
+    const VK_OEM_COMMA: u32 = 0xBC;
+
+    if vk == VK_F5 || vk == VK_F12 {
+        return true;
+    }
+    if alt && (vk == b'D' as u32 || vk == VK_LEFT || vk == VK_RIGHT) {
+        return true;
+    }
+    if ctrl && !alt {
+        if vk == VK_TAB || vk == VK_OEM_COMMA {
+            return true;
+        }
+        if matches!(
+            vk as u8,
+            b'T' | b'W' | b'N' | b'L' | b'R' | b'D' | b'H' | b'J' | b'B' | b'V' | b'1'..=b'9'
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn emit_download_update(
+    hwnd: HWND,
+    dl_id: u64,
+    op_ref: &ICoreWebView2DownloadOperation,
+    ev: &Rc<RefCell<VecDeque<WebViewEvent>>>,
+) {
+    unsafe {
+        let mut path_pw = PWSTR::null();
+        let mut uri_pw = PWSTR::null();
+        let mut recv: i64 = 0;
+        let mut total: i64 = 0;
+        let mut raw_state = COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+        let _ = op_ref.ResultFilePath(&mut path_pw);
+        let _ = op_ref.Uri(&mut uri_pw);
+        let _ = op_ref.BytesReceived(&mut recv);
+        let _ = op_ref.TotalBytesToReceive(&mut total);
+        let _ = op_ref.State(&mut raw_state);
+        let path = pwstr_to_string(path_pw);
+        let url = pwstr_to_string(uri_pw);
+        let filename = Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download")
+            .to_string();
+        let state = if raw_state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+            DownloadState::Completed
+        } else if raw_state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+            let mut reason = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+            let _ = op_ref.InterruptReason(&mut reason);
+            if reason == webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+                DownloadState::Canceled
+            } else if reason == webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+                DownloadState::Paused
+            } else {
+                DownloadState::Interrupted
+            }
+        } else {
+            let mut can_resume = windows::core::BOOL(0);
+            let _ = op_ref.CanResume(&mut can_resume);
+            if can_resume.as_bool() {
+                DownloadState::Paused
+            } else {
+                DownloadState::InProgress
+            }
+        };
+        push_event(
+            ev,
+            hwnd,
+            WebViewEvent::DownloadUpdated {
+                id: dl_id,
+                filename,
+                path,
+                url,
+                received: recv,
+                total,
+                state,
+            },
+        );
+    }
+}
+
+fn request_favicon(
+    webview: &ICoreWebView2,
+    hwnd: HWND,
+    tab_id: u64,
+    events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
+) {
+    let Ok(wv15) = webview.cast::<ICoreWebView2_15>() else {
+        return;
+    };
+    let ev = Rc::clone(events);
+    let cb = GetFaviconCompletedHandler::create(Box::new(move |hr, stream_opt| {
+        if hr.is_err() {
+            return Ok(());
+        }
+        let Some(stream) = stream_opt else {
+            return Ok(());
+        };
+        let mut png_bytes = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let mut read: u32 = 0;
+            let status = unsafe {
+                stream.Read(
+                    chunk.as_mut_ptr() as *mut _,
+                    chunk.len() as u32,
+                    Some(&mut read),
+                )
+            };
+            if status.is_err() || read == 0 {
+                break;
+            }
+            png_bytes.extend_from_slice(&chunk[..read as usize]);
+            if png_bytes.len() > 512 * 1024 {
+                break;
+            }
+        }
+        if !png_bytes.is_empty() {
+            push_event(&ev, hwnd, WebViewEvent::FaviconUpdated { tab_id, png_bytes });
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = wv15.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &cb);
+    }
+}
+
+fn push_event(events: &Rc<RefCell<VecDeque<WebViewEvent>>>, hwnd: HWND, event: WebViewEvent) {
+    events.borrow_mut().push_back(event);
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_APP_WEBVIEW_EVENT, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn should_show_tab(active_visible_tab: Option<u64>, tab_id: u64) -> bool {
+    active_visible_tab == Some(tab_id)
+}
+
+fn pwstr_to_string(ptr: PWSTR) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let s = unsafe { ptr.to_string().unwrap_or_default() };
+    unsafe {
+        windows::Win32::System::Com::CoTaskMemFree(Some(ptr.0 as *const _));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_visible_tab_only_shows_matching_tab() {
+        assert!(!should_show_tab(None, 1));
+        assert!(should_show_tab(Some(2), 2));
+        assert!(!should_show_tab(Some(2), 1));
+    }
+}

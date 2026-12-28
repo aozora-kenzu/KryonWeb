@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Extract and validate release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          $lines = Get-Content -LiteralPath CHANGELOG.md
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match "^## \[$([regex]::Escape($ver))\]") { $start = $i; break }
+          }
+          if ($start -lt 0) { throw "Section [$ver] not found in CHANGELOG.md" }
+          $end = $lines.Count
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match "^## \[") { $end = $i; break }
+          }
+          $section = $lines[($start + 1)..($end - 1)]
+          $headline = ($section | Where-Object { $_.Trim() -ne '' } | Select-Object -First 1)
+          if ([string]::IsNullOrWhiteSpace($headline)) { throw "Release headline is empty for $ver" }
+          if ($headline.Length -gt 80) { throw "Release headline exceeds 80 characters ($($headline.Length))" }
+          $section | Set-Content -LiteralPath RELEASE_NOTES.md -Encoding utf8
+
+      - name: Build, test, and package artifacts
+        shell: pwsh
+        run: ./scripts/publish.ps1
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "KryonWeb - ${{ github.ref_name }}"
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false
+          files: |
+            dist/win-x64/KryonWeb.exe
+            dist/win-x64/KryonWeb.exe.sha256
+            dist/win-x64/KryonWeb-Setup.exe
+            dist/win-x64/KryonWeb-Setup.exe.sha256
+            dist/win-x64/KryonWeb-${{ github.ref_name }}-win-x64-portable.zip
+            dist/win-x64/KryonWeb-${{ github.ref_name }}-win-x64-portable.zip.sha256
