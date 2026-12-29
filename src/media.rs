@@ -217,6 +217,20 @@ pub fn download_media_to_dir(url: &str, filename: &str, dest_dir: &Path) -> Resu
     Ok((path, bytes.len()))
 }
 
+pub fn download_media_to_path(url: &str, dest_path: &Path) -> Result<(PathBuf, usize), String> {
+    let bytes = http_get(url)?;
+    if bytes.is_empty() {
+        return Err("Empty media response.".to_string());
+    }
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("Cannot create folder: {e}"))?;
+        }
+    }
+    atomic_write(dest_path, &bytes).map_err(|e| format!("Failed to save media: {e}"))?;
+    Ok((dest_path.to_path_buf(), bytes.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

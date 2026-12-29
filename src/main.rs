@@ -72,6 +72,7 @@ fn main() {
         if let Err(err) = app::App::run(Some(wa.url.clone()), None, Some(wa)) {
             show_fatal_error("KryonWeb Web App Error", &err);
         }
+        wallpaper::clear_caches();
         drop(_gdiplus);
         unsafe { CoUninitialize(); }
         return;
@@ -113,6 +114,7 @@ fn main() {
         show_fatal_error("KryonWeb Fatal Error", &err);
     }
 
+    wallpaper::clear_caches();
     drop(_gdiplus);
     unsafe {
         CoUninitialize();

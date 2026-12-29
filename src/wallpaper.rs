@@ -38,6 +38,16 @@ thread_local! {
     static THUMB_WP_CACHE: RefCell<HashMap<&'static str, GdiImage>> = RefCell::new(HashMap::new());
 }
 
+/// Releases cached GDI+ wallpaper images before `GdiplusShutdown`.
+pub fn clear_caches() {
+    ACTIVE_WP_CACHE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    THUMB_WP_CACHE.with(|cell| {
+        cell.borrow_mut().clear();
+    });
+}
+
 pub fn resolve_wallpaper_id(id: &str) -> &'static str {
     let normalized = id.trim().to_ascii_lowercase();
     let key = match normalized.as_str() {

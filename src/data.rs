@@ -39,6 +39,12 @@ pub struct BookmarkStore {
     pub items: Vec<Bookmark>,
 }
 
+fn strip_folder_prefix_ascii_ci<'a>(cur: &'a str, prefix: &str) -> Option<&'a str> {
+    cur.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &cur[prefix.len()..])
+}
+
 impl BookmarkStore {
     pub fn load(path: &Path) -> Self {
         Self {
@@ -166,9 +172,11 @@ impl BookmarkStore {
             if cur.eq_ignore_ascii_case(&old_norm) {
                 bm.folder = new_norm.clone();
                 changed += 1;
-            } else if cur.len() > prefix.len() && cur[..prefix.len()].eq_ignore_ascii_case(&prefix) {
-                bm.folder = format!("{new_norm}/{}", &cur[prefix.len()..]);
-                changed += 1;
+            } else if let Some(rest) = strip_folder_prefix_ascii_ci(&cur, &prefix) {
+                if !rest.is_empty() {
+                    bm.folder = format!("{new_norm}/{rest}");
+                    changed += 1;
+                }
             }
         }
         changed
@@ -184,7 +192,7 @@ impl BookmarkStore {
         self.items.retain(|bm| {
             let cur = normalize_folder_path(&bm.folder);
             !cur.eq_ignore_ascii_case(&target)
-                && !(cur.len() > prefix.len() && cur[..prefix.len()].eq_ignore_ascii_case(&prefix))
+                && !strip_folder_prefix_ascii_ci(&cur, &prefix).is_some_and(|rest| !rest.is_empty())
         });
         before - self.items.len()
     }
@@ -219,7 +227,7 @@ impl BookmarkStore {
             .filter(|bm| {
                 let cur = normalize_folder_path(&bm.folder);
                 cur.eq_ignore_ascii_case(&target)
-                    || (cur.len() > prefix.len() && cur[..prefix.len()].eq_ignore_ascii_case(&prefix))
+                    || strip_folder_prefix_ascii_ci(&cur, &prefix).is_some_and(|rest| !rest.is_empty())
             })
             .cloned()
             .collect()
@@ -1301,5 +1309,20 @@ mod tests {
         assert_eq!(store.bookmarks_in_folder("Projects").len(), 3);
         assert_eq!(store.delete_folder("Projects"), 3);
         assert_eq!(store.items.len(), 1);
+    }
+
+    #[test]
+    fn non_ascii_folder_names_never_panic_on_prefix_ops() {
+        let mut store = BookmarkStore::default();
+        store.add_bookmark_in_folder("JP".into(), "https://jp.test".into(), "日本語".into());
+        store.add_bookmark_in_folder("AR".into(), "https://ar.test".into(), "المفضلة".into());
+        store.add_bookmark_in_folder("Emoji".into(), "https://em.test".into(), "🚀 Dev".into());
+        store.add_bookmark_in_folder("Sub".into(), "https://sub.test".into(), "Work/日本語".into());
+
+        assert_eq!(store.bookmarks_in_folder("Work").len(), 1);
+        assert_eq!(store.rename_folder("Work", "Projects"), 1);
+        assert_eq!(store.bookmarks_in_folder("日本語").len(), 1);
+        assert_eq!(store.delete_folder("Projects"), 1);
+        assert_eq!(store.items.len(), 3);
     }
 }

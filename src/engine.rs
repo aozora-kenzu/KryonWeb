@@ -9,7 +9,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
     ICoreWebView2,
     ICoreWebView2AcceleratorKeyPressedEventHandler, ICoreWebView2BrowserExtension,
-    ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2DownloadOperation,
+    ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Deferral,
+    ICoreWebView2DownloadOperation, ICoreWebView2DownloadStartingEventArgs,
     ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
     ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2Profile7,
     ICoreWebView2WebResourceRequestedEventHandler, ICoreWebView2_11, ICoreWebView2_13,
@@ -125,6 +126,10 @@ pub enum WebViewEvent {
         total: i64,
         state: DownloadState,
     },
+    AskDownloadPath {
+        prompt_id: u64,
+        suggested_name: String,
+    },
     ScriptResult {
         tab_id: u64,
         tag: ScriptTag,
@@ -195,6 +200,12 @@ struct PendingExtPopup {
 }
 
 #[derive(Clone)]
+struct PendingDownloadPrompt {
+    args: ICoreWebView2DownloadStartingEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+#[derive(Clone)]
 pub struct EngineConfig {
     pub adblock_enabled: bool,
     pub cosmetic_adblock: bool,
@@ -202,6 +213,9 @@ pub struct EngineConfig {
     pub https_first: bool,
     pub darken_websites: bool,
     pub hardware_acceleration: bool,
+    pub stop_autoplay: bool,
+    pub reduce_ssd_writes: bool,
+    pub ask_download_location: bool,
     pub force_smooth_animations: bool,
     pub reduced_motion: bool,
     pub download_folder: String,
@@ -221,6 +235,9 @@ impl EngineConfig {
             https_first: cfg.https_first,
             darken_websites: cfg.darken_websites,
             hardware_acceleration: cfg.hardware_acceleration,
+            stop_autoplay: cfg.stop_autoplay,
+            reduce_ssd_writes: cfg.reduce_ssd_writes,
+            ask_download_location: cfg.ask_download_location,
             force_smooth_animations: cfg.force_smooth_animations,
             reduced_motion: cfg.reduced_motion,
             download_folder: cfg.effective_download_dir().to_string_lossy().to_string(),
@@ -299,6 +316,12 @@ pub struct WebViewManager {
     pending_https_upgrades: Rc<RefCell<HashMap<u64, (String, String)>>>,
     darken_websites: bool,
     hardware_acceleration: bool,
+    stop_autoplay: bool,
+    reduce_ssd_writes: bool,
+    ask_download_location: Rc<RefCell<bool>>,
+    pending_download_prompts: Rc<RefCell<HashMap<u64, PendingDownloadPrompt>>>,
+    next_dl_prompt_id: Rc<RefCell<u64>>,
+    mem_cache: RefCell<(Option<std::time::Instant>, f64, f64)>,
     motion_prefs: Rc<RefCell<(bool, bool)>>,
     shortcut_map: Rc<RefCell<crate::shortcuts::ShortcutMap>>,
     download_folder: String,
@@ -345,6 +368,12 @@ impl WebViewManager {
             pending_https_upgrades: Rc::new(RefCell::new(HashMap::new())),
             darken_websites: cfg.darken_websites,
             hardware_acceleration: cfg.hardware_acceleration,
+            stop_autoplay: cfg.stop_autoplay,
+            reduce_ssd_writes: cfg.reduce_ssd_writes,
+            ask_download_location: Rc::new(RefCell::new(cfg.ask_download_location)),
+            pending_download_prompts: Rc::new(RefCell::new(HashMap::new())),
+            next_dl_prompt_id: Rc::new(RefCell::new(1)),
+            mem_cache: RefCell::new((None, 0.0, 0.0)),
             motion_prefs: Rc::new(RefCell::new((cfg.force_smooth_animations, cfg.reduced_motion))),
             shortcut_map: Rc::new(RefCell::new(crate::shortcuts::ShortcutMap::default())),
             download_folder: cfg.download_folder,
@@ -441,6 +470,80 @@ impl WebViewManager {
 
     pub fn set_shortcuts(&self, map: crate::shortcuts::ShortcutMap) {
         *self.shortcut_map.borrow_mut() = map;
+    }
+
+    pub fn is_env_initialized(&self) -> bool {
+        self.env_normal_init || self.env_private_init
+    }
+
+    pub fn set_stop_autoplay(&mut self, enabled: bool) {
+        self.stop_autoplay = enabled;
+    }
+
+    pub fn set_reduce_ssd_writes(&mut self, enabled: bool) {
+        self.reduce_ssd_writes = enabled;
+    }
+
+    pub fn set_ask_download_location(&self, enabled: bool) {
+        *self.ask_download_location.borrow_mut() = enabled;
+    }
+
+    pub fn complete_download_prompt(&self, prompt_id: u64, chosen_path: Option<std::path::PathBuf>) {
+        let Some(prompt) = self.pending_download_prompts.borrow_mut().remove(&prompt_id) else {
+            return;
+        };
+        unsafe {
+            match chosen_path {
+                Some(path) => {
+                    let target_w = HSTRING::from(path.as_os_str());
+                    let _ = prompt.args.SetResultFilePath(&target_w);
+                    if let Ok(op) = prompt.args.DownloadOperation() {
+                        attach_download_operation(
+                            self.hwnd,
+                            &op,
+                            &self.downloads,
+                            &self.next_download_id,
+                            &self.events,
+                        );
+                    }
+                }
+                None => {
+                    let _ = prompt.args.SetCancel(true);
+                }
+            }
+            let _ = prompt.deferral.Complete();
+        }
+    }
+
+    /// Returns `(host_app_mb, total_including_webview2_mb)` with a 2-second TTL cache.
+    pub fn memory_usage_mb(&self) -> (f64, f64) {
+        let now = std::time::Instant::now();
+        {
+            let cache = self.mem_cache.borrow();
+            if let Some(ts) = cache.0 {
+                if now.duration_since(ts) < std::time::Duration::from_secs(2) {
+                    return (cache.1, cache.2);
+                }
+            }
+        }
+        let app_mb = current_app_memory_mb();
+        let mut root_pids: HashSet<u32> = HashSet::new();
+        for tc in self.controllers.borrow().values() {
+            let mut pid = 0u32;
+            unsafe {
+                if tc.webview.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
+                    root_pids.insert(pid);
+                }
+            }
+        }
+        let engine_mb = if root_pids.is_empty() {
+            0.0
+        } else {
+            sum_process_tree_working_set_mb(&root_pids)
+        };
+        let total_mb = app_mb + engine_mb;
+        *self.mem_cache.borrow_mut() = (Some(now), app_mb, total_mb);
+        (app_mb, total_mb)
     }
 
     pub fn set_https_first(&self, enabled: bool) {
@@ -1339,6 +1442,12 @@ impl WebViewManager {
             if !self.hardware_acceleration {
                 args.push("--disable-gpu".to_string());
             }
+            if self.stop_autoplay {
+                args.push("--autoplay-policy=document-user-activation-required".to_string());
+            }
+            if self.reduce_ssd_writes {
+                args.push("--disk-cache-size=1048576 --media-cache-size=1048576".to_string());
+            }
             if !args.is_empty() {
                 opts.set_additional_browser_arguments(args.join(" "));
             }
@@ -1420,6 +1529,9 @@ impl WebViewManager {
         let controllers = Rc::clone(&self.controllers);
         let downloads = Rc::clone(&self.downloads);
         let next_download_id = Rc::clone(&self.next_download_id);
+        let ask_download_location = Rc::clone(&self.ask_download_location);
+        let pending_download_prompts = Rc::clone(&self.pending_download_prompts);
+        let next_dl_prompt_id = Rc::clone(&self.next_dl_prompt_id);
         let creating = Rc::clone(&self.creating);
         let active_visible_tab = Rc::clone(&self.active_visible_tab);
         let latest_bounds = Rc::clone(&self.latest_bounds);
@@ -1574,6 +1686,9 @@ impl WebViewManager {
                     &blocker,
                     &downloads,
                     &next_download_id,
+                    &ask_download_location,
+                    &pending_download_prompts,
+                    &next_dl_prompt_id,
                     &dl_folder,
                     &motion_prefs,
                     &shortcut_map,
@@ -1743,6 +1858,9 @@ fn attach_handlers(
     blocker: &Rc<RefCell<Blocker>>,
     downloads: &Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
     next_download_id: &Rc<RefCell<u64>>,
+    ask_download_location: &Rc<RefCell<bool>>,
+    pending_download_prompts: &Rc<RefCell<HashMap<u64, PendingDownloadPrompt>>>,
+    next_dl_prompt_id: &Rc<RefCell<u64>>,
     download_folder: &str,
     motion_prefs: &Rc<RefCell<(bool, bool)>>,
     shortcut_map: &Rc<RefCell<crate::shortcuts::ShortcutMap>>,
@@ -2079,6 +2197,9 @@ fn attach_handlers(
         let events = Rc::clone(events);
         let downloads = Rc::clone(downloads);
         let next_download_id = Rc::clone(next_download_id);
+        let ask_download_location = Rc::clone(ask_download_location);
+        let pending_download_prompts = Rc::clone(pending_download_prompts);
+        let next_dl_prompt_id = Rc::clone(next_dl_prompt_id);
         let dl_dir = download_folder.to_string();
         let h = DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
             let Some(args) = args else { return Ok(()) };
@@ -2127,6 +2248,38 @@ fn attach_handlers(
                         return Ok(());
                     }
                 }
+                if *ask_download_location.borrow() {
+                    if let Ok(deferral) = args.GetDeferral() {
+                        let prompt_id = {
+                            let mut n = next_dl_prompt_id.borrow_mut();
+                            let id = *n;
+                            *n += 1;
+                            id
+                        };
+                        let suggested_name = Path::new(&orig_str)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("download.bin")
+                            .to_string();
+                        pending_download_prompts.borrow_mut().insert(
+                            prompt_id,
+                            PendingDownloadPrompt {
+                                args: args.clone(),
+                                deferral,
+                            },
+                        );
+                        push_event(
+                            &events,
+                            hwnd,
+                            WebViewEvent::AskDownloadPath {
+                                prompt_id,
+                                suggested_name,
+                            },
+                        );
+                        return Ok(());
+                    }
+                }
                 if !dl_dir.is_empty() && !orig_str.is_empty() {
                     if let Some(fname) = Path::new(&orig_str).file_name() {
                         let _ = std::fs::create_dir_all(&dl_dir);
@@ -2135,35 +2288,7 @@ fn attach_handlers(
                         let _ = args.SetResultFilePath(&target_w);
                     }
                 }
-                let dl_id = {
-                    let mut n = next_download_id.borrow_mut();
-                    let id = *n;
-                    *n += 1;
-                    id
-                };
-                downloads.borrow_mut().insert(dl_id, op.clone());
-
-                emit_download_update(hwnd, dl_id, &op, &events);
-
-                let ev_bytes = Rc::clone(&events);
-                let bh = BytesReceivedChangedEventHandler::create(Box::new(move |s, _a| {
-                    if let Some(op_s) = s {
-                        emit_download_update(hwnd, dl_id, &op_s, &ev_bytes);
-                    }
-                    Ok(())
-                }));
-                let mut t1 = 0i64;
-                let _ = op.add_BytesReceivedChanged(&bh, &mut t1);
-
-                let ev_state = Rc::clone(&events);
-                let sh = StateChangedEventHandler::create(Box::new(move |s, _a| {
-                    if let Some(op_s) = s {
-                        emit_download_update(hwnd, dl_id, &op_s, &ev_state);
-                    }
-                    Ok(())
-                }));
-                let mut t2 = 0i64;
-                let _ = op.add_StateChanged(&sh, &mut t2);
+                attach_download_operation(hwnd, &op, &downloads, &next_download_id, &events);
             }
             Ok(())
         }));
@@ -2620,11 +2745,105 @@ fn is_local_or_private_host(host: &str) -> bool {
 }
 
 /// Upgrades public `http://` URLs to `https://` unless the host is local/private or bypassed.
+fn sum_process_tree_working_set_mb(root_pids: &HashSet<u32>) -> f64 {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return 0.0;
+        };
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                children
+                    .entry(pe.th32ParentProcessID)
+                    .or_default()
+                    .push(pe.th32ProcessID);
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+
+        let mut seen = HashSet::new();
+        let mut stack: Vec<u32> = root_pids.iter().copied().collect();
+        let mut total_bytes = 0u64;
+        while let Some(pid) = stack.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            if let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut pmc = PROCESS_MEMORY_COUNTERS {
+                    cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                    ..Default::default()
+                };
+                if K32GetProcessMemoryInfo(hproc, &mut pmc, pmc.cb).as_bool() {
+                    total_bytes = total_bytes.saturating_add(pmc.WorkingSetSize as u64);
+                }
+                let _ = CloseHandle(hproc);
+            }
+            if let Some(kids) = children.get(&pid) {
+                stack.extend_from_slice(kids);
+            }
+        }
+        total_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+unsafe fn attach_download_operation(
+    hwnd: HWND,
+    op: &ICoreWebView2DownloadOperation,
+    downloads: &Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
+    next_download_id: &Rc<RefCell<u64>>,
+    events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
+) {
+    let dl_id = {
+        let mut n = next_download_id.borrow_mut();
+        let id = *n;
+        *n += 1;
+        id
+    };
+    downloads.borrow_mut().insert(dl_id, op.clone());
+
+    emit_download_update(hwnd, dl_id, op, events);
+
+    let ev_bytes = Rc::clone(events);
+    let bh = BytesReceivedChangedEventHandler::create(Box::new(move |s, _a| {
+        if let Some(op_s) = s {
+            emit_download_update(hwnd, dl_id, &op_s, &ev_bytes);
+        }
+        Ok(())
+    }));
+    let mut t1 = 0i64;
+    let _ = op.add_BytesReceivedChanged(&bh, &mut t1);
+
+    let ev_state = Rc::clone(events);
+    let sh = StateChangedEventHandler::create(Box::new(move |s, _a| {
+        if let Some(op_s) = s {
+            emit_download_update(hwnd, dl_id, &op_s, &ev_state);
+        }
+        Ok(())
+    }));
+    let mut t2 = 0i64;
+    let _ = op.add_StateChanged(&sh, &mut t2);
+}
+
 pub fn upgrade_http_to_https_if_eligible(
     url: &str,
     bypassed_hosts: &HashSet<String>,
 ) -> Option<(String, String)> {
-    if url.len() < 8 || !url[..7].eq_ignore_ascii_case("http://") {
+    if url.len() < 8 || !url.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
         return None;
     }
     let rest = &url[7..];
@@ -2702,5 +2921,8 @@ mod tests {
         assert!(upgrade_http_to_https_if_eligible("http://[::1]:5000/", &bypassed).is_none());
         assert!(upgrade_http_to_https_if_eligible("http://nas.local/", &bypassed).is_none());
         assert!(upgrade_http_to_https_if_eligible("http://intranet/", &bypassed).is_none());
+        // Non-ASCII strings whose byte index 7 falls inside a multi-byte char must never panic
+        assert!(upgrade_http_to_https_if_eligible("データテストテスト", &bypassed).is_none());
+        assert!(upgrade_http_to_https_if_eligible("https://日本語.jp/", &bypassed).is_none());
     }
 }

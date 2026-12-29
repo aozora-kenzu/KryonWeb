@@ -671,7 +671,8 @@ pub fn paint_side_panel(
                 let by = y + r * s(32);
                 draw_pill(canvas, hdc, &mut hits, RECT { left: bx, top: by, right: bx + sw, bottom: by + s(26) }, se.label, config.search_engine == se.value, PanelAction::SetSearchEngine(se.value.to_string()));
             }
-            y += 2 * s(32) + s(8);
+            let se_rows = (SEARCH_ENGINES.len() as i32 + 1) / 2;
+            y += se_rows * s(32) + s(8);
 
             // Encrypted DNS (2-column grid — full names!)
             section_label(hdc, "ENCRYPTED DNS (DoH)", y);
@@ -692,7 +693,8 @@ pub fn paint_side_panel(
             section_label(hdc, "EMBER PRIVATE TIMER", y);
             y += s(20);
             let eg = s(5);
-            let ew = (body_w - eg * 4) / 5;
+            let en = EMBER_TIMEOUT_OPTIONS.len().max(1) as i32;
+            let ew = (body_w - eg * (en - 1)) / en;
             for (i, &mins) in EMBER_TIMEOUT_OPTIONS.iter().enumerate() {
                 let bx = left + i as i32 * (ew + eg);
                 let lbl = if mins == 0 { "Off".to_string() } else { format!("{mins}m") };

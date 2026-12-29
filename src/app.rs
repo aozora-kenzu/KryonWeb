@@ -10,7 +10,7 @@ use crate::dialog::{
 };
 use crate::downloads::DownloadStore;
 use crate::engine::{
-    current_app_memory_mb, webview2_runtime_version, EngineConfig, ScriptTag,
+    webview2_runtime_version, EngineConfig, ScriptTag,
     WebViewEvent, WebViewManager, WM_APP_WEBVIEW_EVENT,
 };
 use crate::shortcuts::{KeyBinding, ShortcutAction, ShortcutMap};
@@ -1190,7 +1190,7 @@ impl App {
             &self.config,
             &self.extensions,
             self.zoom_pct,
-            current_app_memory_mb().round() as u32,
+            self.engine.memory_usage_mb().1.round() as u32,
             Rc::clone(&self.popup_result),
         );
     }
@@ -1875,7 +1875,7 @@ impl App {
         self.hide_overlays();
         let mut pt = POINT { x: if align_right { rc.right } else { rc.left }, y: if open_upward { rc.top - 4 } else { rc.bottom + 4 } };
         unsafe { let _ = ClientToScreen(self.hwnd, &mut pt); }
-        let ram = current_app_memory_mb().round() as u32;
+        let ram = self.engine.memory_usage_mb().1.round() as u32;
         let z = self.tabs.active().zoom_pct;
         self.zoom_pct = z;
         self.active_popup_hwnd = show_popup(self.hwnd, pt.x, pt.y, align_right, open_upward, kind, self.effective_dpi(), self.theme, self.lang, &self.config, &self.extensions, z, ram, Rc::clone(&self.popup_result));
@@ -2556,7 +2556,7 @@ impl App {
             PageAction::CustomizeStartPage => {
                 let mut pt = POINT { x: self.layout.width / 2, y: self.layout.height / 2 };
                 unsafe { let _ = ClientToScreen(self.hwnd, &mut pt); }
-                show_popup(self.hwnd, pt.x, pt.y, false, false, PopupKind::StartContext, self.effective_dpi(), self.theme, self.lang, &self.config, &self.extensions, self.zoom_pct, current_app_memory_mb().round() as u32, Rc::clone(&self.popup_result));
+                show_popup(self.hwnd, pt.x, pt.y, false, false, PopupKind::StartContext, self.effective_dpi(), self.theme, self.lang, &self.config, &self.extensions, self.zoom_pct, self.engine.memory_usage_mb().1.round() as u32, Rc::clone(&self.popup_result));
             }
             PageAction::ToggleBookmarksBar => { self.config.show_bookmarks_bar = !self.config.show_bookmarks_bar; let _ = self.config.save(&self.storage); self.update_layout(); }
             PageAction::ToggleBookmarksBarNewtabOnly => { self.config.bookmarks_bar_newtab_only = !self.config.bookmarks_bar_newtab_only; let _ = self.config.save(&self.storage); self.update_layout(); }
@@ -2637,7 +2637,11 @@ impl App {
                     }
                 }
             }
-            PageAction::ToggleAskDownloadLocation => { self.config.ask_download_location = !self.config.ask_download_location; let _ = self.config.save(&self.storage); }
+            PageAction::ToggleAskDownloadLocation => {
+                self.config.ask_download_location = !self.config.ask_download_location;
+                self.engine.set_ask_download_location(self.config.ask_download_location);
+                let _ = self.config.save(&self.storage);
+            }
             PageAction::ToggleAdBlock => { self.config.adblock_enabled = !self.config.adblock_enabled; self.engine.set_adblock_enabled(self.config.adblock_enabled); let _ = self.config.save(&self.storage); }
             PageAction::ToggleEasyList => {
                 self.config.easylist_enabled = !self.config.easylist_enabled;
@@ -2662,7 +2666,14 @@ impl App {
                 self.engine.set_anti_adblock_enabled(self.config.anti_adblock_dismiss);
                 let _ = self.config.save(&self.storage);
             }
-            PageAction::ToggleStopAutoplay => { self.config.stop_autoplay = !self.config.stop_autoplay; let _ = self.config.save(&self.storage); }
+            PageAction::ToggleStopAutoplay => {
+                self.config.stop_autoplay = !self.config.stop_autoplay;
+                self.engine.set_stop_autoplay(self.config.stop_autoplay);
+                let _ = self.config.save(&self.storage);
+                if self.engine.is_env_initialized() {
+                    self.show_toast("Restart KryonWeb to apply autoplay policy.", ToastKind::Info);
+                }
+            }
             PageAction::ToggleNotifications => { self.config.windows_notifications = !self.config.windows_notifications; let _ = self.config.save(&self.storage); }
             PageAction::ClearHistory => { self.history.clear(); let _ = self.history.save(&self.storage.history_path()); }
             PageAction::ClearAllSiteData => {
@@ -2683,11 +2694,23 @@ impl App {
                 }
             }
             PageAction::ShowMemoryDetails => {
-                let app_mb = current_app_memory_mb();
-                self.show_notice(&format!("KryonWeb host process: {app_mb:.1} MB\nLoaded webview tabs: {}\nMemory limit: {} MB", self.engine.loaded_tab_count(), self.config.memory_limit_mb));
+                let (app_mb, total_mb) = self.engine.memory_usage_mb();
+                let engine_mb = (total_mb - app_mb).max(0.0);
+                self.show_notice(&format!(
+                    "Total memory: {total_mb:.1} MB\nKryonWeb host process: {app_mb:.1} MB\nWebView2 engine: {engine_mb:.1} MB\nLoaded webview tabs: {}\nMemory limit: {} MB",
+                    self.engine.loaded_tab_count(),
+                    self.config.memory_limit_mb
+                ));
             }
             PageAction::SetMemoryLimit(mb) => { self.config.memory_limit_mb = mb; let _ = self.config.save(&self.storage); }
-            PageAction::ToggleReduceSsd => { self.config.reduce_ssd_writes = !self.config.reduce_ssd_writes; let _ = self.config.save(&self.storage); }
+            PageAction::ToggleReduceSsd => {
+                self.config.reduce_ssd_writes = !self.config.reduce_ssd_writes;
+                self.engine.set_reduce_ssd_writes(self.config.reduce_ssd_writes);
+                let _ = self.config.save(&self.storage);
+                if self.engine.is_env_initialized() {
+                    self.show_toast("Restart KryonWeb to apply SSD cache reduction.", ToastKind::Info);
+                }
+            }
             PageAction::ToggleHardwareAccel => { self.config.hardware_acceleration = !self.config.hardware_acceleration; let _ = self.config.save(&self.storage); self.show_toast(tr(self.lang, "toast_restart_hw"), ToastKind::Info); }
             PageAction::ToggleForceSmoothAnimations => {
                 self.config.force_smooth_animations = !self.config.force_smooth_animations;
@@ -2813,7 +2836,7 @@ impl App {
                 let browsers = detect_installed_browsers();
                 let mut pt = POINT { x: self.layout.width / 2, y: self.layout.height / 2 };
                 unsafe { let _ = ClientToScreen(self.hwnd, &mut pt); }
-                show_popup(self.hwnd, pt.x, pt.y, true, false, PopupKind::ImportBookmarks(browsers), self.effective_dpi(), self.theme, self.lang, &self.config, &self.extensions, self.zoom_pct, current_app_memory_mb().round() as u32, Rc::clone(&self.popup_result));
+                show_popup(self.hwnd, pt.x, pt.y, true, false, PopupKind::ImportBookmarks(browsers), self.effective_dpi(), self.theme, self.lang, &self.config, &self.extensions, self.zoom_pct, self.engine.memory_usage_mb().1.round() as u32, Rc::clone(&self.popup_result));
             }
             PageAction::ImportPasswords => self.handle_panel_action(PanelAction::ImportPasswordsCsv),
             PageAction::ExportBookmarks => {
@@ -3628,6 +3651,15 @@ impl App {
                     if !self.panel_open && state == crate::downloads::DownloadState::InProgress { self.panel_open = true; self.panel_tab = PanelTab::Downloads; self.update_layout(); }
                     need_paint = true;
                 }
+                WebViewEvent::AskDownloadPath { prompt_id, suggested_name } => {
+                    let chosen = pick_save_file(
+                        self.hwnd,
+                        "Save Download As",
+                        "All Files (*.*)|*.*",
+                        &suggested_name,
+                    );
+                    self.engine.complete_download_prompt(prompt_id, chosen);
+                }
                 WebViewEvent::ScriptResult { tab_id, tag, json_result } => { self.handle_script_result(tab_id, tag, &json_result); need_paint = true; }
                 WebViewEvent::AcceleratorKey { vk, ctrl, shift, alt } => self.handle_shortcut(vk, ctrl, shift, alt),
                 WebViewEvent::ContextMenuRequested {
@@ -3670,7 +3702,7 @@ impl App {
                         &self.config,
                         &self.extensions,
                         self.zoom_pct,
-                        current_app_memory_mb().round() as u32,
+                        self.engine.memory_usage_mb().1.round() as u32,
                         Rc::clone(&self.popup_result),
                     );
                 }
@@ -3869,20 +3901,40 @@ impl App {
             PanelAction::DownloadMedia(i) => {
                 let tid = self.tabs.active().id;
                 if let Some(item) = self.tab_media.get(&tid).and_then(|v| v.get(i)).cloned() {
+                    let chosen_path = if self.config.ask_download_location {
+                        match pick_save_file(
+                            self.hwnd,
+                            "Save Media As",
+                            "All Files (*.*)|*.*",
+                            &item.filename,
+                        ) {
+                            Some(p) => Some(p),
+                            None => return,
+                        }
+                    } else {
+                        None
+                    };
                     let dl_id = self.next_media_dl_id;
                     self.next_media_dl_id += 1;
                     let dest_dir = self.config.effective_download_dir();
-                    self.downloads.add_or_update(dl_id, item.filename.clone(), String::new(), item.url.clone(), 0, 0, crate::downloads::DownloadState::InProgress);
+                    let disp_name = chosen_path
+                        .as_ref()
+                        .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()))
+                        .unwrap_or_else(|| item.filename.clone());
+                    self.downloads.add_or_update(dl_id, disp_name.clone(), String::new(), item.url.clone(), 0, 0, crate::downloads::DownloadState::InProgress);
                     let _ = self.downloads.save(&self.storage.downloads_path());
-                    self.show_toast(&format!("Downloading {}...", item.filename), ToastKind::Info);
+                    self.show_toast(&format!("Downloading {}...", disp_name), ToastKind::Info);
                     let queue = Arc::clone(&self.async_queue);
                     let hwnd_raw = self.hwnd.0 as isize;
                     std::thread::spawn(move || {
-                        let res = crate::media::download_media_to_dir(&item.url, &item.filename, &dest_dir);
+                        let res = match chosen_path {
+                            Some(p) => crate::media::download_media_to_path(&item.url, &p),
+                            None => crate::media::download_media_to_dir(&item.url, &item.filename, &dest_dir),
+                        };
                         if let Ok(mut q) = queue.lock() {
                             q.push_back(AsyncResult::MediaDownloaded {
                                 id: dl_id,
-                                filename: item.filename,
+                                filename: disp_name,
                                 url: item.url,
                                 result: res,
                             });
@@ -4155,7 +4207,7 @@ impl App {
             &self.config,
             &self.extensions,
             self.zoom_pct,
-            current_app_memory_mb().round() as u32,
+            self.engine.memory_usage_mb().1.round() as u32,
             Rc::clone(&self.popup_result),
         );
     }
@@ -4177,7 +4229,7 @@ impl App {
             &self.config,
             &self.extensions,
             self.zoom_pct,
-            current_app_memory_mb().round() as u32,
+            self.engine.memory_usage_mb().1.round() as u32,
             Rc::clone(&self.popup_result),
         );
     }
@@ -4416,7 +4468,7 @@ impl App {
             &self.config,
             &self.extensions,
             self.tabs.active().zoom_pct,
-            current_app_memory_mb().round() as u32,
+            self.engine.memory_usage_mb().1.round() as u32,
             Rc::clone(&self.popup_result),
         );
     }
@@ -4432,8 +4484,7 @@ impl App {
                         let active_url = self.tabs.active().url.clone();
                         let is_bm = self.bookmarks.is_bookmarked(&active_url);
                         let eff_dpi = self.effective_dpi();
-                        let ram_app = current_app_memory_mb();
-                        let ram_total = ram_app;
+                        let (ram_app, ram_total) = self.engine.memory_usage_mb();
                         let mem_ratio = if self.config.memory_limit_mb > 0 { (ram_total / self.config.memory_limit_mb as f64) as f32 } else { 0.1 };
 
                         if let Some(ref mut tour) = self.welcome_tour {
@@ -5117,7 +5168,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 app.show_bookmark_context_menu(BookmarkContextTarget::BarEmpty, pt.x, pt.y);
             } else if is_newtab_url(&active_url) && contains(&app.layout.content, x, y) {
                 // Image 3: Right-click Start Page opens custom Context Menu popup!
-                show_popup(hwnd, pt.x, pt.y, false, false, PopupKind::StartContext, app.effective_dpi(), app.theme, app.lang, &app.config, &app.extensions, app.zoom_pct, current_app_memory_mb().round() as u32, Rc::clone(&app.popup_result));
+                show_popup(hwnd, pt.x, pt.y, false, false, PopupKind::StartContext, app.effective_dpi(), app.theme, app.lang, &app.config, &app.extensions, app.zoom_pct, app.engine.memory_usage_mb().1.round() as u32, Rc::clone(&app.popup_result));
             }
             LRESULT(0)
         }
@@ -5236,7 +5287,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         need_paint = true;
                     }
                 }
-                if app.config.memory_limit_mb > 0 && current_app_memory_mb() > app.config.memory_limit_mb as f64 {
+                if app.config.memory_limit_mb > 0 && app.engine.memory_usage_mb().1 > app.config.memory_limit_mb as f64 {
                     app.douse_other_tabs_now();
                     need_paint = true;
                 }
