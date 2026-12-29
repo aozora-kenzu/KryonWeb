@@ -191,6 +191,7 @@ struct TabController {
     webview: ICoreWebView2,
     #[allow(dead_code)]
     is_private: bool,
+    cosmetic_script_id: Rc<RefCell<Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -440,6 +441,36 @@ fn apply_preferred_color_scheme(webview: &ICoreWebView2, is_dark: bool) {
     }
 }
 
+fn sync_cosmetic_doc_script(
+    webview: &ICoreWebView2,
+    script_id_slot: &Rc<RefCell<Option<String>>>,
+    active: bool,
+) {
+    if active {
+        if script_id_slot.borrow().is_some() {
+            return;
+        }
+        let slot = Rc::clone(script_id_slot);
+        let js_w = HSTRING::from(COSMETIC_JS);
+        let cb = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+            move |hr, id| {
+                if hr.is_ok() && !id.is_empty() {
+                    *slot.borrow_mut() = Some(id);
+                }
+                Ok(())
+            },
+        ));
+        unsafe {
+            let _ = webview.AddScriptToExecuteOnDocumentCreated(&js_w, &cb);
+        }
+    } else if let Some(id) = script_id_slot.borrow_mut().take() {
+        let id_w = HSTRING::from(id);
+        unsafe {
+            let _ = webview.RemoveScriptToExecuteOnDocumentCreated(&id_w);
+        }
+    }
+}
+
 fn tally_shield_blocked(
     webview: &ICoreWebView2,
     tab_id: u64,
@@ -630,15 +661,19 @@ impl WebViewManager {
                 let _ = ext.Enable(enabled, &cb);
             }
         }
-        if !enabled {
-            let clear_js = HSTRING::from(
-                "document.getElementById('kryon-cosmetic-style')?.remove();document.getElementById('kryon-site-cosmetic')?.remove();window.__kryonAntiAdblockEnabled=false;",
-            );
-            for tc in self.controllers.borrow().values() {
-                let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
-                unsafe {
-                    let _ = tc.webview.ExecuteScript(&clear_js, &noop);
-                }
+        let cosmetic_active = enabled && *self.cosmetic_enabled.borrow();
+        let js = HSTRING::from(if cosmetic_active {
+            COSMETIC_JS
+        } else if !enabled {
+            "window.__kryonCosmeticEnabled=false;window.__kryonAntiAdblockEnabled=false;document.getElementById('kryon-cosmetic-style')?.remove();document.getElementById('kryon-site-cosmetic')?.remove();"
+        } else {
+            "window.__kryonCosmeticEnabled=false;document.getElementById('kryon-cosmetic-style')?.remove();document.getElementById('kryon-site-cosmetic')?.remove();"
+        });
+        for tc in self.controllers.borrow().values() {
+            sync_cosmetic_doc_script(&tc.webview, &tc.cosmetic_script_id, cosmetic_active);
+            let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+            unsafe {
+                let _ = tc.webview.ExecuteScript(&js, &noop);
             }
         }
     }
@@ -926,9 +961,10 @@ impl WebViewManager {
         let js = HSTRING::from(if active {
             COSMETIC_JS
         } else {
-            "document.getElementById('kryon-cosmetic-style')?.remove();document.getElementById('kryon-site-cosmetic')?.remove();"
+            "window.__kryonCosmeticEnabled=false;document.getElementById('kryon-cosmetic-style')?.remove();document.getElementById('kryon-site-cosmetic')?.remove();"
         });
         for tc in self.controllers.borrow().values() {
+            sync_cosmetic_doc_script(&tc.webview, &tc.cosmetic_script_id, active);
             let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
             unsafe {
                 let _ = tc.webview.ExecuteScript(&js, &noop);
@@ -2028,6 +2064,11 @@ impl WebViewManager {
                     &events,
                 );
 
+                let cosmetic_script_id = Rc::new(RefCell::new(None));
+                if *cosmetic_enabled.borrow() && blocker.borrow().enabled {
+                    sync_cosmetic_doc_script(&webview, &cosmetic_script_id, true);
+                }
+
                 let nav_url = if let Some(latest) = pending.borrow_mut().remove(&tab_id) {
                     let cur_b = *latest_bounds.borrow();
                     if (cur_b.right <= cur_b.left || cur_b.bottom <= cur_b.top)
@@ -2053,6 +2094,7 @@ impl WebViewManager {
                         controller,
                         webview,
                         is_private,
+                        cosmetic_script_id,
                     },
                 );
 

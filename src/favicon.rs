@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 const MIN_FAVICON_BYTES: usize = 16;
 const MAX_FAVICON_BYTES: usize = 512_000;
+const MAX_CACHED_FAVICONS: usize = 96;
 
 /// Checks common raster/icon magic bytes so HTML error pages are never cached as favicons.
 pub fn is_valid_image_bytes(bytes: &[u8]) -> bool {
@@ -65,6 +66,9 @@ pub fn load_cached_favicons(dir: &Path) -> HashMap<String, GdiImage> {
         return map;
     };
     for entry in entries.flatten() {
+        if map.len() >= MAX_CACHED_FAVICONS {
+            break;
+        }
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("fav") {
             continue;

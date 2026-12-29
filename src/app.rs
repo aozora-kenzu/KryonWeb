@@ -3467,6 +3467,11 @@ impl App {
                 }
                 AsyncResult::BookmarkFaviconLoaded { host, bytes } => {
                     if let Some(img) = GdiImage::from_image_bytes(&bytes) {
+                        if self.host_favicons.len() >= 96 && !self.host_favicons.contains_key(&host) {
+                            if let Some(evict) = self.host_favicons.keys().next().cloned() {
+                                self.host_favicons.remove(&evict);
+                            }
+                        }
                         self.host_favicons.insert(host, img);
                     }
                 }
@@ -3629,7 +3634,13 @@ impl App {
                     need_paint = true;
                 }
                 WebViewEvent::PreviewCaptured { tab_id, png_bytes } => {
-                    if let Some(img) = GdiImage::from_png_bytes_scaled(&png_bytes, 480, 280) {
+                    if let Some(img) = GdiImage::from_png_bytes_scaled(&png_bytes, 320, 186) {
+                        if self.tab_previews.len() >= 6 && !self.tab_previews.contains_key(&tab_id) {
+                            let active_id = self.tabs.active().id;
+                            if let Some(evict) = self.tab_previews.keys().copied().find(|&id| id != active_id) {
+                                self.tab_previews.remove(&evict);
+                            }
+                        }
                         self.tab_previews.insert(tab_id, Rc::new(img));
                         if self.tab_preview_wnd.as_ref().and_then(|p| p.current_tab_id()) == Some(tab_id) {
                             if let Some(idx) = self.tabs.tabs().iter().position(|t| t.id == tab_id) {
@@ -3684,6 +3695,11 @@ impl App {
                         if let Some(host) = crate::blocker::extract_host(&tab.url) {
                             let host_key = host.to_ascii_lowercase();
                             if let Some(himg) = GdiImage::from_image_bytes(&png_bytes) {
+                                if self.host_favicons.len() >= 96 && !self.host_favicons.contains_key(&host_key) {
+                                    if let Some(evict) = self.host_favicons.keys().next().cloned() {
+                                        self.host_favicons.remove(&evict);
+                                    }
+                                }
                                 self.host_favicons.insert(host_key.clone(), himg);
                             }
                             crate::favicon::save_host_favicon(&self.storage.favicons_dir(), &host_key, &png_bytes);
@@ -5095,6 +5111,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.update_layout();
             if wparam.0 == 1 {
                 app.hide_toast_window();
+                crate::wallpaper::trim_caches(false, false);
+                app.tab_previews.clear();
             } else {
                 app.sync_toast_window();
             }

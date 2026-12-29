@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
 pub(crate) const DEFAULT_BLOCKED_DOMAINS: &[&str] = &[
     // Google Ads & Analytics
@@ -207,88 +208,63 @@ pub(crate) const DEFAULT_BLOCKED_PATTERNS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct Blocker {
     pub enabled: bool,
-    blocked_domains: HashSet<String>,
+    blocked_domain_hashes: Vec<u64>,
     exception_domains: HashSet<String>,
     blocked_patterns: Vec<String>,
-    site_hide: HashMap<String, Vec<String>>,
-    site_show: HashMap<String, Vec<String>>,
+    sites_file: Option<PathBuf>,
     dnr_rule_count: usize,
     cosmetic_count: usize,
 }
 
 impl Blocker {
     pub fn new(enabled: bool) -> Self {
-        let blocked_domains = DEFAULT_BLOCKED_DOMAINS
+        let mut blocked_domain_hashes: Vec<u64> = DEFAULT_BLOCKED_DOMAINS
             .iter()
-            .map(|d| d.to_ascii_lowercase())
+            .map(|d| fnv1a_64_lower(d))
             .collect();
+        blocked_domain_hashes.sort_unstable();
+        blocked_domain_hashes.dedup();
+        blocked_domain_hashes.shrink_to_fit();
         let blocked_patterns = DEFAULT_BLOCKED_PATTERNS
             .iter()
             .map(|p| p.to_ascii_lowercase())
             .collect();
         Self {
             enabled,
-            blocked_domains,
+            blocked_domain_hashes,
             exception_domains: HashSet::new(),
             blocked_patterns,
-            site_hide: HashMap::new(),
-            site_show: HashMap::new(),
+            sites_file: None,
             dnr_rule_count: 0,
             cosmetic_count: 0,
         }
     }
 
     pub fn reload_from_shield(&mut self, shield_dir: &Path, custom_filters_path: &Path) {
-        self.blocked_domains = DEFAULT_BLOCKED_DOMAINS
-            .iter()
-            .map(|d| d.to_ascii_lowercase())
-            .collect();
+        self.blocked_domain_hashes.clear();
+        self.blocked_domain_hashes.extend(
+            DEFAULT_BLOCKED_DOMAINS
+                .iter()
+                .map(|d| fnv1a_64_lower(d)),
+        );
         self.blocked_patterns = DEFAULT_BLOCKED_PATTERNS
             .iter()
             .map(|p| p.to_ascii_lowercase())
             .collect();
         self.exception_domains.clear();
-        self.site_hide.clear();
-        self.site_show.clear();
+        self.sites_file = {
+            let p = shield_dir.join("sites.txt");
+            p.is_file().then_some(p)
+        };
         self.dnr_rule_count = 0;
         self.cosmetic_count = 0;
 
-        if let Ok(hosts_txt) = fs::read_to_string(shield_dir.join("hosts.txt")) {
-            for line in hosts_txt.lines() {
-                let h = line.trim().to_ascii_lowercase();
+        if let Ok(file) = fs::File::open(shield_dir.join("hosts.txt")) {
+            let reader = BufReader::new(file);
+            for line in reader.lines().map_while(Result::ok) {
+                let h = line.trim();
                 if !h.is_empty() && h.contains('.') {
-                    self.blocked_domains.insert(h);
-                }
-            }
-        }
-
-        if let Ok(sites_txt) = fs::read_to_string(shield_dir.join("sites.txt")) {
-            for line in sites_txt.lines() {
-                let mut parts = line.splitn(3, '\t');
-                let Some(dom_raw) = parts.next() else { continue };
-                let dom = dom_raw.trim().to_ascii_lowercase();
-                if dom.is_empty() {
-                    continue;
-                }
-                let hide_raw = parts.next().unwrap_or("");
-                let show_raw = parts.next().unwrap_or("");
-                let hide_sep = if hide_raw.contains('\x1f') { '\x1f' } else { ',' };
-                let hide_list: Vec<String> = hide_raw
-                    .split(hide_sep)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !hide_list.is_empty() {
-                    self.site_hide.insert(dom.clone(), hide_list);
-                }
-                let show_sep = if show_raw.contains('\x1f') { '\x1f' } else { ',' };
-                let show_list: Vec<String> = show_raw
-                    .split(show_sep)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !show_list.is_empty() {
-                    self.site_show.insert(dom, show_list);
+                    self.blocked_domain_hashes.push(fnv1a_64_lower(h));
                 }
             }
         }
@@ -299,34 +275,51 @@ impl Blocker {
         }
 
         let _ = self.load_custom_rules_from_file(custom_filters_path);
+        self.blocked_domain_hashes.sort_unstable();
+        self.blocked_domain_hashes.dedup();
+        self.blocked_domain_hashes.shrink_to_fit();
     }
 
     pub fn site_cosmetic_css(&self, url: &str) -> Option<String> {
-        if !self.enabled || self.site_hide.is_empty() {
+        if !self.enabled {
             return None;
         }
+        let path = self.sites_file.as_ref()?;
         let host = extract_host(url)?.to_ascii_lowercase();
+        let mut chain: Vec<&str> = Vec::with_capacity(4);
+        let mut slice = host.as_str();
+        loop {
+            chain.push(slice);
+            match slice.find('.') {
+                Some(dot_idx) => slice = &slice[dot_idx + 1..],
+                None => break,
+            }
+        }
+
+        let file = fs::File::open(path).ok()?;
+        let reader = BufReader::new(file);
         let mut hide_set: Vec<String> = Vec::new();
         let mut seen_hide: HashSet<String> = HashSet::new();
         let mut show_set: HashSet<String> = HashSet::new();
 
-        let mut slice = host.as_str();
-        loop {
-            if let Some(shows) = self.site_show.get(slice) {
-                for s in shows {
-                    show_set.insert(s.clone());
+        for line in reader.lines().map_while(Result::ok) {
+            let mut parts = line.splitn(3, '\t');
+            let Some(dom_raw) = parts.next() else { continue };
+            let dom = dom_raw.trim();
+            if dom.is_empty() || !chain.iter().any(|c| c.eq_ignore_ascii_case(dom)) {
+                continue;
+            }
+            let hide_raw = parts.next().unwrap_or("");
+            let show_raw = parts.next().unwrap_or("");
+            let hide_sep = if hide_raw.contains('\x1f') { '\x1f' } else { ',' };
+            for s in hide_raw.split(hide_sep).map(str::trim).filter(|s| !s.is_empty()) {
+                if seen_hide.insert(s.to_string()) {
+                    hide_set.push(s.to_string());
                 }
             }
-            if let Some(hides) = self.site_hide.get(slice) {
-                for h in hides {
-                    if seen_hide.insert(h.clone()) {
-                        hide_set.push(h.clone());
-                    }
-                }
-            }
-            match slice.find('.') {
-                Some(dot_idx) => slice = &slice[dot_idx + 1..],
-                None => break,
+            let show_sep = if show_raw.contains('\x1f') { '\x1f' } else { ',' };
+            for s in show_raw.split(show_sep).map(str::trim).filter(|s| !s.is_empty()) {
+                show_set.insert(s.to_string());
             }
         }
 
@@ -361,7 +354,7 @@ impl Blocker {
             } else if let Some(rest) = line.strip_prefix("||") {
                 let dom = clean_abp_domain(rest);
                 if !dom.is_empty() {
-                    self.blocked_domains.insert(dom);
+                    self.blocked_domain_hashes.push(fnv1a_64_lower(&dom));
                     added += 1;
                 }
             } else if line.starts_with('/') && line.len() >= 3 {
@@ -370,10 +363,14 @@ impl Blocker {
             } else if !line.contains(' ') && line.contains('.') {
                 let dom = clean_abp_domain(line);
                 if !dom.is_empty() {
-                    self.blocked_domains.insert(dom);
+                    self.blocked_domain_hashes.push(fnv1a_64_lower(&dom));
                     added += 1;
                 }
             }
+        }
+        if added > 0 {
+            self.blocked_domain_hashes.sort_unstable();
+            self.blocked_domain_hashes.dedup();
         }
         added
     }
@@ -390,7 +387,7 @@ impl Blocker {
         if domain_matches_set(&host_lower, &self.exception_domains) {
             return false;
         }
-        if domain_matches_set(&host_lower, &self.blocked_domains) {
+        if domain_matches_hashes(&host_lower, &self.blocked_domain_hashes) {
             return true;
         }
 
@@ -422,7 +419,7 @@ impl Blocker {
         if self.dnr_rule_count > 0 {
             self.dnr_rule_count + self.cosmetic_count
         } else {
-            self.blocked_domains.len() + self.blocked_patterns.len()
+            self.blocked_domain_hashes.len() + self.blocked_patterns.len()
         }
     }
 }
@@ -444,6 +441,29 @@ fn clean_abp_domain(raw: &str) -> String {
         stripped
     } else {
         String::new()
+    }
+}
+
+fn fnv1a_64_lower(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        hash ^= b.to_ascii_lowercase() as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn domain_matches_hashes(host_lower: &str, sorted_hashes: &[u64]) -> bool {
+    let mut slice = host_lower;
+    loop {
+        let h = fnv1a_64_lower(slice);
+        if sorted_hashes.binary_search(&h).is_ok() {
+            return true;
+        }
+        match slice.find('.') {
+            Some(dot_idx) => slice = &slice[dot_idx + 1..],
+            None => return false,
+        }
     }
 }
 

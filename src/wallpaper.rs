@@ -175,7 +175,9 @@ pub fn paint_wallpaper(
             };
             if needs_load {
                 if let Some(bytes) = embedded_webp_bytes(resolved) {
-                    if let Some(img) = GdiImage::from_webp_bytes_thumb(bytes, 1920, 1080) {
+                    let max_w = (w.ceil() as u32).clamp(960, 1600);
+                    let max_h = (h.ceil() as u32).clamp(540, 900);
+                    if let Some(img) = GdiImage::from_webp_bytes_thumb(bytes, max_w, max_h) {
                         *slot = Some((resolved, img));
                     }
                 }
@@ -347,8 +349,21 @@ mod tests {
     fn decodes_default_webp_wallpaper() {
         let bytes = embedded_webp_bytes("kryon-current").unwrap();
         let (w, h, rgba) = crate::gfx::decode_webp_rgba(bytes).expect("decode kryon-current.webp");
-        assert_eq!(w, 2048);
-        assert_eq!(h, 1152);
+        assert_eq!(w, 1600);
+        assert_eq!(h, 900);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn decodes_all_embedded_webp_wallpapers() {
+        for wp in WALLPAPERS {
+            if let Some(bytes) = embedded_webp_bytes(wp.id) {
+                let (w, h, rgba) = crate::gfx::decode_webp_rgba(bytes)
+                    .unwrap_or_else(|| panic!("failed to decode {}.webp", wp.id));
+                assert!(w > 0 && w <= 1600, "{} bad width {w}", wp.id);
+                assert!(h > 0 && h <= 900, "{} bad height {h}", wp.id);
+                assert_eq!(rgba.len(), (w * h * 4) as usize);
+            }
+        }
     }
 }
