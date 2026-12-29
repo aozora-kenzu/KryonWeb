@@ -74,14 +74,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA,
     GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
     HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE,
-    LR_LOADFROMFILE, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER,
+    LR_LOADFROMFILE, LR_SHARED, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER,
     SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE,
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCCREATE,
     WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const EDIT_ID: usize = 1001;
@@ -329,6 +329,8 @@ impl App {
         let profiles = crate::profiles::ProfileStore::load(&storage.base_root);
         let history = HistoryStore::load(&storage.history_path());
         let downloads = DownloadStore::load(&storage.downloads_path());
+        let max_browser_dl_id = downloads.items.iter().map(|d| d.id).filter(|&id| id < 1_000_000).max().unwrap_or(0);
+        let max_media_dl_id = downloads.items.iter().map(|d| d.id).filter(|&id| id >= 1_000_000).max().unwrap_or(1_000_000);
         let carbon = crate::carbon::CarbonStats::load(&storage.carbon_path());
         let passwords = PasswordVault::load(&storage.vault_path());
         let notes = NoteStore::load(&storage.notes_path());
@@ -361,7 +363,7 @@ impl App {
             Some(windows::Win32::UI::WindowsAndMessaging::HICON(h.0))
         });
         let icon_big = custom_ico.unwrap_or_else(|| unsafe {
-            LoadImageW(Some(hinstance), PCWSTR(1 as *const u16), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE)
+            LoadImageW(Some(hinstance), PCWSTR(1 as *const u16), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED)
                 .ok()
                 .map(|h| windows::Win32::UI::WindowsAndMessaging::HICON(h.0))
                 .unwrap_or_default()
@@ -475,6 +477,7 @@ impl App {
         );
         let ext_paths: Vec<String> = extensions.items.iter().filter(|e| e.enabled).map(|e| e.path.clone()).collect();
         let mut engine = WebViewManager::new(hwnd, storage.clone(), EngineConfig::from_app(&config, ext_paths));
+        engine.set_next_download_id(max_browser_dl_id.saturating_add(1).max(1));
         let shortcuts = ShortcutMap::from_overrides(&config.custom_shortcuts);
         engine.set_shortcuts(shortcuts.clone());
         let cached_favicons = crate::favicon::load_cached_favicons(&storage.favicons_dir());
@@ -561,7 +564,7 @@ impl App {
             bookmarks,
             profiles,
             tab_media: HashMap::new(),
-            next_media_dl_id: 1_000_000,
+            next_media_dl_id: max_media_dl_id.saturating_add(1),
             collapsed_bm_folders: HashSet::new(),
             bm_folder_anchor_rc: None,
             history,
@@ -1389,6 +1392,7 @@ impl App {
             }
         }
         if self.tabs.activate(index) {
+            self.capturing_shortcut = None;
             self.page_scroll = 0;
             self.page_hover_idx = None;
             self.zoom_pct = self.tabs.active().zoom_pct;
@@ -1917,7 +1921,17 @@ impl App {
             }
             PopupAction::OpenMediaPanel => self.open_panel(PanelTab::Media),
             PopupAction::OpenNotesPanel => self.open_panel(PanelTab::Notes),
-            PopupAction::SavePage => { self.engine.execute_script(self.tabs.active().id, "window.print()", ScriptTag::MediaAction); }
+            PopupAction::SavePage => {
+                if !is_internal_url(&self.tabs.active().url) {
+                    self.engine.execute_script(
+                        self.tabs.active().id,
+                        "document.documentElement ? '<!DOCTYPE html>\\n' + document.documentElement.outerHTML : ''",
+                        ScriptTag::SavePageHtml,
+                    );
+                } else {
+                    self.show_toast("Cannot save an internal page.", ToastKind::Info);
+                }
+            }
             PopupAction::PrintPage => { self.engine.execute_script(self.tabs.active().id, "window.print()", ScriptTag::MediaAction); }
             PopupAction::OpenHistoryPanel => self.open_panel(PanelTab::History),
             PopupAction::OpenBookmarksPanel => self.open_panel(PanelTab::Bookmarks),
@@ -2454,6 +2468,7 @@ impl App {
     fn handle_page_action(&mut self, action: PageAction) {
         match action {
             PageAction::SelectSection(sec) => {
+                self.capturing_shortcut = None;
                 self.settings_section = sec;
                 if sec == SettingsSection::General {
                     self.refresh_default_browser_status();
@@ -2481,6 +2496,7 @@ impl App {
             PageAction::SetLanguage(code) => {
                 self.config.language = code.clone();
                 self.lang = Lang::from_code(&code);
+                self.engine.set_language(code);
                 for tab in self.tabs.tabs_mut() {
                     if let Some(title) = localized_internal_tab_title(self.lang, &tab.url, tab.is_private) {
                         tab.title = title;
@@ -2643,6 +2659,7 @@ impl App {
                 let _ = self.config.save(&self.storage);
             }
             PageAction::ToggleAdBlock => { self.config.adblock_enabled = !self.config.adblock_enabled; self.engine.set_adblock_enabled(self.config.adblock_enabled); let _ = self.config.save(&self.storage); }
+            PageAction::ToggleCosmeticAdBlock => { self.config.cosmetic_adblock = !self.config.cosmetic_adblock; self.engine.set_cosmetic_enabled(self.config.cosmetic_adblock); let _ = self.config.save(&self.storage); }
             PageAction::ToggleEasyList => {
                 self.config.easylist_enabled = !self.config.easylist_enabled;
                 let _ = self.config.save(&self.storage);
@@ -2674,7 +2691,11 @@ impl App {
                     self.show_toast("Restart KryonWeb to apply autoplay policy.", ToastKind::Info);
                 }
             }
-            PageAction::ToggleNotifications => { self.config.windows_notifications = !self.config.windows_notifications; let _ = self.config.save(&self.storage); }
+            PageAction::ToggleNotifications => {
+                self.config.windows_notifications = !self.config.windows_notifications;
+                self.engine.set_windows_notifications(self.config.windows_notifications);
+                let _ = self.config.save(&self.storage);
+            }
             PageAction::ClearHistory => { self.history.clear(); let _ = self.history.save(&self.storage.history_path()); }
             PageAction::ClearAllSiteData => {
                 self.history.clear();
@@ -2683,13 +2704,27 @@ impl App {
                 let _ = fs::remove_dir_all(self.storage.webview_default_dir());
                 self.show_notice(tr(self.lang, "toast_cleared_data"));
             }
-            PageAction::SetDoh(id) => { self.config.doh_provider = id; let _ = self.config.save(&self.storage); }
+            PageAction::SetDoh(id) => {
+                self.config.doh_provider = id.clone();
+                self.engine.set_doh(id, self.config.custom_doh_url.clone());
+                let _ = self.config.save(&self.storage);
+                if self.engine.is_env_initialized() {
+                    self.show_toast("Restart KryonWeb to apply DNS (DoH) settings.", ToastKind::Info);
+                }
+            }
             PageAction::SetCustomDoh => {
                 if let Some(u) = self.prompt(tr(self.lang, "prompt_custom_doh_title"), tr(self.lang, "prompt_custom_doh_lbl"), &self.config.custom_doh_url) {
-                    if u.trim().starts_with("https://") {
-                        self.config.custom_doh_url = u.trim().to_string();
+                    let trimmed = u.trim();
+                    if trimmed.starts_with("https://") {
+                        self.config.custom_doh_url = trimmed.to_string();
                         self.config.doh_provider = "custom".to_string();
+                        self.engine.set_doh("custom".to_string(), trimmed.to_string());
                         let _ = self.config.save(&self.storage);
+                        if self.engine.is_env_initialized() {
+                            self.show_toast("Restart KryonWeb to apply DNS (DoH) settings.", ToastKind::Info);
+                        }
+                    } else {
+                        self.show_toast("Custom DoH URL must start with https://", ToastKind::Warning);
                     }
                 }
             }
@@ -2711,7 +2746,12 @@ impl App {
                     self.show_toast("Restart KryonWeb to apply SSD cache reduction.", ToastKind::Info);
                 }
             }
-            PageAction::ToggleHardwareAccel => { self.config.hardware_acceleration = !self.config.hardware_acceleration; let _ = self.config.save(&self.storage); self.show_toast(tr(self.lang, "toast_restart_hw"), ToastKind::Info); }
+            PageAction::ToggleHardwareAccel => {
+                self.config.hardware_acceleration = !self.config.hardware_acceleration;
+                self.engine.set_hardware_acceleration(self.config.hardware_acceleration);
+                let _ = self.config.save(&self.storage);
+                self.show_toast(tr(self.lang, "toast_restart_hw"), ToastKind::Info);
+            }
             PageAction::ToggleForceSmoothAnimations => {
                 self.config.force_smooth_animations = !self.config.force_smooth_animations;
                 if self.config.force_smooth_animations { self.config.reduced_motion = false; }
@@ -2744,6 +2784,7 @@ impl App {
                     self.capturing_shortcut = None;
                 } else {
                     self.capturing_shortcut = Some(id);
+                    unsafe { let _ = SetFocus(Some(self.hwnd)); }
                 }
             }
             PageAction::ResetShortcuts => {
@@ -2924,17 +2965,40 @@ impl App {
                     self.bookmarks.items = payload.bookmarks;
                     self.history.items = payload.history;
                     self.notes.items = payload.notes;
+                    self.config_corrupt_lock = false;
                     self.lang = Lang::from_code(&self.config.language);
+                    for tab in self.tabs.tabs_mut() {
+                        if let Some(title) = localized_internal_tab_title(self.lang, &tab.url, tab.is_private) {
+                            tab.title = title;
+                        }
+                    }
+                    self.custom_wp_img = if !self.config.custom_wallpaper_path.is_empty() {
+                        GdiImage::from_file(Path::new(&self.config.custom_wallpaper_path))
+                    } else {
+                        None
+                    };
                     self.shortcuts = ShortcutMap::from_overrides(&self.config.custom_shortcuts);
                     self.capturing_shortcut = None;
                     self.engine.set_shortcuts(self.shortcuts.clone());
                     self.engine.set_adblock_enabled(self.config.adblock_enabled);
+                    self.engine.set_cosmetic_enabled(self.config.cosmetic_adblock);
                     self.engine.set_https_first(self.config.https_first);
                     self.engine.set_anti_adblock_enabled(self.config.anti_adblock_dismiss);
                     self.engine.set_darken_websites(self.config.darken_websites);
+                    self.engine.set_download_folder(self.config.effective_download_dir().to_string_lossy().to_string());
+                    self.engine.set_ask_download_location(self.config.ask_download_location);
+                    self.engine.set_stop_autoplay(self.config.stop_autoplay);
+                    self.engine.set_reduce_ssd_writes(self.config.reduce_ssd_writes);
+                    self.engine.set_windows_notifications(self.config.windows_notifications);
+                    self.engine.set_doh(self.config.doh_provider.clone(), self.config.custom_doh_url.clone());
+                    self.engine.set_hardware_acceleration(self.config.hardware_acceleration);
+                    self.engine.set_language(self.config.language.clone());
+                    self.engine.set_extensions_enabled(self.config.extensions_enabled);
                     self.engine.set_motion_prefs(self.config.force_smooth_animations, self.config.reduced_motion);
                     self.engine.reload_shield_rules_and_extension();
+                    self.start_filter_lists_update(false, false);
                     self.refresh_theme();
+                    self.rebuild_dpi_assets();
                     self.apply_cue_banner();
                     self.update_layout();
                     self.update_window_title();
@@ -3766,6 +3830,39 @@ impl App {
                     .unwrap_or(0);
                 self.carbon.record_page_transfer(bytes);
             }
+            ScriptTag::SavePageHtml => {
+                let html: String = serde_json::from_str(json_result).unwrap_or_default();
+                if html.is_empty() {
+                    self.show_toast("Nothing to save on this page.", ToastKind::Warning);
+                    return;
+                }
+                let default_name = {
+                    let title = self
+                        .tabs
+                        .find_index_by_id(tab_id)
+                        .and_then(|i| self.tabs.tabs().get(i))
+                        .map(|t| t.title.as_str())
+                        .unwrap_or("page");
+                    let sanitized: String = title
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' { c } else { '_' })
+                        .take(64)
+                        .collect();
+                    let trimmed = sanitized.trim();
+                    format!("{}.html", if trimmed.is_empty() { "page" } else { trimmed })
+                };
+                if let Some(path) = pick_save_file(
+                    self.hwnd,
+                    tr(self.lang, "save_page"),
+                    "HTML Files (*.html;*.htm)|*.html;*.htm|All Files (*.*)|*.*",
+                    &default_name,
+                ) {
+                    match crate::config::atomic_write(&path, html.as_bytes()) {
+                        Ok(()) => self.show_toast(&format!("Saved page to {}", path.display()), ToastKind::Success),
+                        Err(e) => self.show_toast(&format!("Save failed: {e}"), ToastKind::Error),
+                    }
+                }
+            }
             ScriptTag::Autofill => { if json_result == "true" { self.show_notice(tr(self.lang, "toast_autofill_ok")); } }
             ScriptTag::TranslateApply | ScriptTag::TranslateRestore => {}
         }
@@ -3985,9 +4082,32 @@ impl App {
             }
             PanelAction::RemoveExtension(i) => self.remove_extension_safe(i),
             PanelAction::SetTheme(id) => { self.config.theme_id = id; let _ = self.config.save(&self.storage); self.refresh_theme(); }
-            PanelAction::SetLanguage(code) => { self.config.language = code.clone(); self.lang = Lang::from_code(&code); self.apply_cue_banner(); self.update_window_title(); let _ = self.config.save(&self.storage); }
+            PanelAction::SetLanguage(code) => {
+                self.config.language = code.clone();
+                self.lang = Lang::from_code(&code);
+                self.engine.set_language(code);
+                for tab in self.tabs.tabs_mut() {
+                    if let Some(title) = localized_internal_tab_title(self.lang, &tab.url, tab.is_private) {
+                        tab.title = title;
+                    }
+                }
+                self.apply_cue_banner();
+                self.update_window_title();
+                let _ = self.config.save(&self.storage);
+            }
             PanelAction::SetSearchEngine(val) => { self.config.search_engine = val; let _ = self.config.save(&self.storage); }
-            PanelAction::SetDoh(id) => { self.config.doh_provider = id; let _ = self.config.save(&self.storage); }
+            PanelAction::SetDoh(id) => {
+                if id == "custom" {
+                    self.handle_page_action(PageAction::SetCustomDoh);
+                } else {
+                    self.config.doh_provider = id.clone();
+                    self.engine.set_doh(id, self.config.custom_doh_url.clone());
+                    let _ = self.config.save(&self.storage);
+                    if self.engine.is_env_initialized() {
+                        self.show_toast("Restart KryonWeb to apply DNS (DoH) settings.", ToastKind::Info);
+                    }
+                }
+            }
             PanelAction::SetEmberTimeout(m) => { self.config.ember_timeout_mins = m; let _ = self.config.save(&self.storage); }
             PanelAction::ToggleAdBlock => { self.config.adblock_enabled = !self.config.adblock_enabled; self.engine.set_adblock_enabled(self.config.adblock_enabled); let _ = self.config.save(&self.storage); }
             PanelAction::ToggleCosmeticAdBlock => { self.config.cosmetic_adblock = !self.config.cosmetic_adblock; self.engine.set_cosmetic_enabled(self.config.cosmetic_adblock); let _ = self.config.save(&self.storage); }
@@ -4000,7 +4120,15 @@ impl App {
             }
             PanelAction::ToggleBookmarksBar => { self.config.show_bookmarks_bar = !self.config.show_bookmarks_bar; let _ = self.config.save(&self.storage); self.update_layout(); }
             PanelAction::ToggleRestoreSession => { self.config.restore_session = !self.config.restore_session; let _ = self.config.save(&self.storage); }
-            PanelAction::ToggleExtensionsEnabled => { self.config.extensions_enabled = !self.config.extensions_enabled; let _ = self.config.save(&self.storage); }
+            PanelAction::ToggleExtensionsEnabled => {
+                self.config.extensions_enabled = !self.config.extensions_enabled;
+                self.engine.set_extensions_enabled(self.config.extensions_enabled);
+                let _ = self.config.save(&self.storage);
+                self.update_layout();
+                if self.engine.is_env_initialized() {
+                    self.show_toast("Restart KryonWeb to fully apply extension setting.", ToastKind::Info);
+                }
+            }
             PanelAction::OpenDataFolder => { let _ = self.storage.ensure_root(); unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(self.storage.root.as_os_str()), None, None, SW_SHOW); } }
         }
         self.invalidate();
@@ -5295,10 +5423,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u32;
-            let (ctrl, shift, alt) = (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0, GetKeyState(VK_MENU.0 as i32) < 0);
-            if app.welcome_tour.is_some() && !ctrl && !alt {
+            let (ctrl, shift, alt) = (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0, GetKeyState(VK_MENU.0 as i32) < 0 || msg == WM_SYSKEYDOWN);
+            if msg == WM_KEYDOWN && app.welcome_tour.is_some() && !ctrl && !alt {
                 match vk {
                     0x1B => { app.close_welcome_tour(true); return LRESULT(0); } // Escape
                     0x0D => { app.handle_tour_action(TourAction::NextStep); return LRESULT(0); } // Enter
@@ -5313,27 +5441,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
             }
             if let Some(target_id) = app.capturing_shortcut.clone() {
-                if vk == crate::shortcuts::VK_ESCAPE {
-                    app.capturing_shortcut = None;
-                    app.invalidate();
+                if handle_shortcut_capture(app, target_id, vk, ctrl, shift, alt) {
                     return LRESULT(0);
                 }
-                if matches!(vk, crate::shortcuts::VK_SHIFT | crate::shortcuts::VK_CONTROL | crate::shortcuts::VK_MENU) {
-                    return LRESULT(0);
-                }
-                let candidate = KeyBinding::new(vk, ctrl, shift, alt);
-                if candidate.is_safe_for_rebind() {
-                    app.config.custom_shortcuts.insert(target_id, candidate);
-                    app.shortcuts = ShortcutMap::from_overrides(&app.config.custom_shortcuts);
-                    app.engine.set_shortcuts(app.shortcuts.clone());
-                    let _ = app.config.save(&app.storage);
-                    app.capturing_shortcut = None;
-                    app.show_toast(&format!("Shortcut updated to {}", candidate.format_label()), ToastKind::Success);
-                } else {
-                    app.show_toast("That key combo cannot be bound (reserved for typing/clipboard).", ToastKind::Warning);
-                }
-                app.invalidate();
-                return LRESULT(0);
             }
             if app.shortcuts.is_intercepted(vk, ctrl, shift, alt) { app.handle_shortcut(vk, ctrl, shift, alt); return LRESULT(0); }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -5414,7 +5524,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_SETFOCUS => { app.focus_active_webview_if_ready(); app.invalidate(); LRESULT(0) }
-        WM_KILLFOCUS => { app.invalidate(); LRESULT(0) }
+        WM_KILLFOCUS => {
+            app.capturing_shortcut = None;
+            app.invalidate();
+            LRESULT(0)
+        }
         WM_CLOSE => { app.hide_overlays(); app.hide_toast_window(); app.close_extension_popup(); app.save_state_on_close(); let _ = DestroyWindow(hwnd); LRESULT(0) }
         WM_DESTROY => {
             let _ = app.carbon.save(&app.storage.carbon_path());
@@ -5424,6 +5538,56 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+fn handle_shortcut_capture(
+    app: &mut App,
+    target_id: String,
+    vk: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) -> bool {
+    if vk == crate::shortcuts::VK_ESCAPE {
+        app.capturing_shortcut = None;
+        app.invalidate();
+        return true;
+    }
+    if matches!(
+        vk,
+        crate::shortcuts::VK_SHIFT | crate::shortcuts::VK_CONTROL | crate::shortcuts::VK_MENU
+    ) {
+        return true;
+    }
+    let candidate = KeyBinding::new(vk, ctrl, shift, alt);
+    if candidate.is_safe_for_rebind() {
+        let conflicting: Vec<String> = app
+            .config
+            .custom_shortcuts
+            .iter()
+            .filter(|(k, v)| k.as_str() != target_id && **v == candidate)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &conflicting {
+            app.config.custom_shortcuts.remove(k);
+        }
+        app.config.custom_shortcuts.insert(target_id, candidate);
+        app.shortcuts = ShortcutMap::from_overrides(&app.config.custom_shortcuts);
+        app.engine.set_shortcuts(app.shortcuts.clone());
+        let _ = app.config.save(&app.storage);
+        app.capturing_shortcut = None;
+        app.show_toast(
+            &format!("Shortcut updated to {}", candidate.format_label()),
+            ToastKind::Success,
+        );
+    } else {
+        app.show_toast(
+            "That key combo cannot be bound (reserved for typing/clipboard).",
+            ToastKind::Warning,
+        );
+    }
+    app.invalidate();
+    true
 }
 
 pub fn match_host_prefix(typed: &str, url: &str) -> Option<String> {

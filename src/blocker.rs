@@ -272,16 +272,18 @@ impl Blocker {
                 }
                 let hide_raw = parts.next().unwrap_or("");
                 let show_raw = parts.next().unwrap_or("");
+                let hide_sep = if hide_raw.contains('\x1f') { '\x1f' } else { ',' };
                 let hide_list: Vec<String> = hide_raw
-                    .split(',')
+                    .split(hide_sep)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
                 if !hide_list.is_empty() {
                     self.site_hide.insert(dom.clone(), hide_list);
                 }
+                let show_sep = if show_raw.contains('\x1f') { '\x1f' } else { ',' };
                 let show_list: Vec<String> = show_raw
-                    .split(',')
+                    .split(show_sep)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();

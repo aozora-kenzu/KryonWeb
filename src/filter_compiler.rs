@@ -138,6 +138,9 @@ fn is_valid_css_selector(sel: &str) -> bool {
     if s.is_empty() || s.len() > 256 {
         return false;
     }
+    if s.contains('\x1f') || s.contains('\t') || s.contains('\r') || s.contains('\n') {
+        return false;
+    }
     let lower = s.to_ascii_lowercase();
     for bad in [
         ":-abp-",
@@ -268,6 +271,7 @@ pub fn compile_abp_lists(
 
     let mut site_hide: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut site_show: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut global_cosmetic_exceptions: HashSet<String> = HashSet::new();
 
     for &src in sources {
         for raw_line in src.lines() {
@@ -281,7 +285,9 @@ pub fn compile_abp_lists(
                     continue;
                 }
                 if where_part.is_empty() {
-                    if !is_exception && generic_seen.insert(sel.to_string()) {
+                    if is_exception {
+                        global_cosmetic_exceptions.insert(sel.to_string());
+                    } else if generic_seen.insert(sel.to_string()) {
                         generic_selectors.push(sel.to_string());
                     }
                 } else if let Some((yes, no)) = parse_domain_list(where_part, ',') {
@@ -578,6 +584,11 @@ pub fn compile_abp_lists(
     let dnr_count = dnr_rules.len();
     let ads_json = serde_json::to_string(&dnr_rules).unwrap_or_else(|_| "[]".to_string());
 
+    // Remove globally excepted cosmetic selectors (#@#.sel)
+    if !global_cosmetic_exceptions.is_empty() {
+        generic_selectors.retain(|s| !global_cosmetic_exceptions.contains(s));
+    }
+
     // Build chunked generic cosmetic CSS
     let mut hide_css = String::new();
     for chunk in generic_selectors.chunks(CSS_CHUNK_SIZE) {
@@ -585,7 +596,7 @@ pub fn compile_abp_lists(
         hide_css.push_str("{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important}\n");
     }
 
-    // Build per-site cosmetic rules file (domain<TAB>hide<TAB>show)
+    // Build per-site cosmetic rules file (domain<TAB>hide<TAB>show, Unit Separator \x1f between selectors)
     let mut all_sites: BTreeSet<String> = BTreeSet::new();
     all_sites.extend(site_hide.keys().cloned());
     all_sites.extend(site_show.keys().cloned());
@@ -596,18 +607,18 @@ pub fn compile_abp_lists(
             .get(&domain)
             .map(|s| s.iter().map(|x| x.as_str()).collect())
             .unwrap_or_default();
-        if hide_list.is_empty() {
-            continue;
-        }
         let show_list: Vec<&str> = site_show
             .get(&domain)
             .map(|s| s.iter().map(|x| x.as_str()).collect())
             .unwrap_or_default();
+        if hide_list.is_empty() && show_list.is_empty() {
+            continue;
+        }
         sites_txt.push_str(&domain);
         sites_txt.push('\t');
-        sites_txt.push_str(&hide_list.join(","));
+        sites_txt.push_str(&hide_list.join("\x1f"));
         sites_txt.push('\t');
-        sites_txt.push_str(&show_list.join(","));
+        sites_txt.push_str(&show_list.join("\x1f"));
         sites_txt.push('\n');
         cosmetic_sites += 1;
     }
@@ -811,8 +822,12 @@ mod tests {
 @@||safe.example.com^$domain=news.example.net|~skip.news.example.net
 /banner_ad_unit.js$image
 ##.global-ad-box
+##.global-excepted
+#@#.global-excepted
 news.example.net##.sponsored-card
+news.example.net##:is(.promo-a, .promo-b)
 news.example.net#@#.keep-this
+sub.news.example.net#@#.sponsored-card
 ";
         let compiled = compile_abp_lists(&[sample], &["doubleclick.net"], &["/pagead/"], true, true);
         let rules: Vec<Value> = serde_json::from_str(&compiled.ads_json).expect("valid ads.json");
@@ -825,8 +840,10 @@ news.example.net#@#.keep-this
         assert!(compiled.hosts_txt.contains("doubleclick.net"));
         assert!(!compiled.hosts_txt.contains("tracker.example.org")); // conditional ($third-party,script)
         assert!(compiled.hide_css.contains(".global-ad-box"));
+        assert!(!compiled.hide_css.contains(".global-excepted"));
         assert!(compiled.hide_css.contains("display:none!important"));
-        assert!(compiled.sites_txt.contains("news.example.net\t.sponsored-card\t.keep-this"));
+        assert!(compiled.sites_txt.contains("news.example.net\t.sponsored-card\x1f:is(.promo-a, .promo-b)\t.keep-this"));
+        assert!(compiled.sites_txt.contains("sub.news.example.net\t\t.sponsored-card"));
         assert!(compiled.manifest_json.contains("\"declarativeNetRequest\""));
         assert!(compiled.manifest_json.contains("hide.css"));
     }

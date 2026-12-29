@@ -274,7 +274,7 @@ impl ShortcutMap {
             return true;
         }
         // Built-in secondary browser accelerators that stay active alongside custom bindings.
-        if vk == VK_F5 || vk == VK_F11 || vk == VK_F12 {
+        if vk == VK_F5 {
             return true;
         }
         if alt && (vk == b'D' as u32 || vk == 0x25 || vk == 0x27) {
@@ -287,7 +287,7 @@ impl ShortcutMap {
             if matches!(vk, VK_OEM_PLUS | VK_ADD | VK_OEM_MINUS | VK_SUBTRACT | VK_NUMPAD0) {
                 return true;
             }
-            if (b'0'..=b'9').contains(&(vk as u8)) {
+            if !shift && (b'0'..=b'9').contains(&(vk as u8)) {
                 return true;
             }
         }

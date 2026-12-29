@@ -8,7 +8,7 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD,
     NIM_DELETE, NOTIFYICONDATAW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{LoadImageW, HICON, IMAGE_ICON, LR_DEFAULTSIZE};
+use windows::Win32::UI::WindowsAndMessaging::{LoadImageW, HICON, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED};
 
 static NEXT_NOTIFY_ID: AtomicU32 = AtomicU32::new(0x4B52);
 
@@ -53,7 +53,7 @@ pub fn show_windows_notification(hwnd: HWND, title: &str, body: &str) {
                     IMAGE_ICON,
                     0,
                     0,
-                    LR_DEFAULTSIZE,
+                    LR_DEFAULTSIZE | LR_SHARED,
                 )
                 .ok()
                 .map(|h| HICON(h.0))

@@ -95,6 +95,7 @@ pub enum PageAction {
     ChangeDownloadFolder,
     ToggleAskDownloadLocation,
     ToggleAdBlock,
+    ToggleCosmeticAdBlock,
     ToggleEasyList,
     ToggleEasyPrivacy,
     UpdateFilterLists,
@@ -567,19 +568,39 @@ pub fn paint_settings_page(
         push_hit(hits, trc, act);
     };
 
-    let draw_segmented = |canvas: &Canvas, hdc: HDC, hits: &mut Vec<PageHit>, yy: i32, rx: i32, opts: &[(&str, bool, PageAction)]| {
+    let draw_segmented_row = |canvas: &Canvas, hdc: HDC, hits: &mut Vec<PageHit>, yy: &mut i32, heading: &str, desc: &str, opts: &[(&str, bool, PageAction)]| {
         let gap = s(4);
-        let mut total_w = 0;
-        let widths: Vec<i32> = opts.iter().map(|(l, _, _)| (l.chars().count() as i32 * s(8) + s(24)).max(s(50))).collect();
-        for w in &widths { total_w += *w; }
-        total_w += gap * (opts.len() as i32 - 1);
-        let box_x = rx - total_w;
-        canvas.fill_round_rect((box_x - s(4)) as f32, (yy - s(3)) as f32, (total_w + s(8)) as f32, sf(36), sf(10), theme.card_bg, 255);
-        canvas.stroke_round_rect((box_x - s(4)) as f32 + 0.5, (yy - s(3)) as f32 + 0.5, (total_w + s(7)) as f32, sf(35), sf(10), 1.0, theme.border, 200);
+        let pad_x = s(22);
+        let mut widths: Vec<i32> = opts
+            .iter()
+            .map(|(l, _, _)| (crate::brand_ui::measure_text_width(hdc, assets.font_badge, l) + pad_x).max(s(46)))
+            .collect();
+        let mut total_w: i32 = widths.iter().sum::<i32>() + gap * (opts.len() as i32 - 1).max(0);
+        let stack = total_w > max_w * 56 / 100;
+        let max_box_w = (max_w - s(8)).max(s(120));
+        if total_w > max_box_w && total_w > 0 {
+            let avail = (max_box_w - gap * (opts.len() as i32 - 1).max(0)).max(s(40));
+            let sum_w: i32 = widths.iter().sum();
+            if sum_w > 0 {
+                for w in &mut widths {
+                    *w = ((*w as i64 * avail as i64) / sum_w as i64).max(s(32) as i64) as i32;
+                }
+                total_w = widths.iter().sum::<i32>() + gap * (opts.len() as i32 - 1).max(0);
+            }
+        }
+        let (text_right, box_x, box_y, next_dy) = if stack {
+            (right, left + s(4), *yy + s(54), s(98))
+        } else {
+            (right - total_w - s(24), right - total_w, *yy + s(12), s(62))
+        };
+        draw_text_ellipsis(hdc, assets.font_ui_bold, heading, RECT { left, top: *yy + s(8), right: text_right.max(left + s(60)), bottom: *yy + s(30) }, theme.text_primary);
+        draw_text_ellipsis(hdc, assets.font_badge, desc, RECT { left, top: *yy + s(30), right: text_right.max(left + s(60)), bottom: *yy + s(48) }, theme.text_muted);
+        canvas.fill_round_rect((box_x - s(4)) as f32, (box_y - s(3)) as f32, (total_w + s(8)) as f32, sf(36), sf(10), theme.card_bg, 255);
+        canvas.stroke_round_rect((box_x - s(4)) as f32 + 0.5, (box_y - s(3)) as f32 + 0.5, (total_w + s(7)) as f32, sf(35), sf(10), 1.0, theme.border, 200);
         let mut cx = box_x;
         for (i, (label, active, act)) in opts.iter().enumerate() {
             let bw = widths[i];
-            let rc = RECT { left: cx, top: yy, right: cx + bw, bottom: yy + s(30) };
+            let rc = RECT { left: cx, top: box_y, right: cx + bw, bottom: box_y + s(30) };
             let hov = hover_idx == Some(hits.len());
             if *active || hov {
                 canvas.fill_round_rect(rc.left as f32, rc.top as f32, bw as f32, sf(30), sf(7), if *active { theme.tab_active_bg } else { theme.tab_hover_bg }, 255);
@@ -591,6 +612,7 @@ pub fn paint_settings_page(
             push_hit(hits, rc, act.clone());
             cx += bw + gap;
         }
+        *yy += next_dy;
     };
 
     match section {
@@ -666,13 +688,11 @@ pub fn paint_settings_page(
 
             draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "search_heading"), RECT { left, top: y, right, bottom: y + s(28) }, theme.text_primary);
             y += s(36);
-            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "search_engine"), RECT { left, top: y + s(8), right: left + s(240), bottom: y + s(30) }, theme.text_primary);
-            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "search_engine_desc"), RECT { left, top: y + s(30), right: left + s(270), bottom: y + s(48) }, theme.text_muted);
             let se_opts: Vec<(&str, bool, PageAction)> = SEARCH_ENGINES.iter().map(|se| {
                 (se.label, config.search_engine == se.value, PageAction::SetSearchEngine(se.value.to_string()))
             }).collect();
-            draw_segmented(canvas, hdc, &mut hits, y + s(12), right, &se_opts);
-            y += s(62); divider(y); y += s(10);
+            draw_segmented_row(canvas, hdc, &mut hits, &mut y, tr(lang, "search_engine"), tr(lang, "search_engine_desc"), &se_opts);
+            divider(y); y += s(10);
 
             draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "custom_search_engines"), RECT { left, top: y + s(8), right: right - s(120), bottom: y + s(30) }, theme.text_primary);
             draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "custom_search_engines_desc"), RECT { left, top: y + s(30), right: right - s(120), bottom: y + s(48) }, theme.text_muted);
@@ -771,25 +791,21 @@ pub fn paint_settings_page(
             // Window section (Image 9b)
             draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "window_heading"), RECT { left, top: y, right, bottom: y + s(28) }, theme.text_primary);
             y += s(34);
-            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "color_mode"), RECT { left, top: y + s(8), right: left + s(260), bottom: y + s(30) }, theme.text_primary);
-            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "color_mode_desc"), RECT { left, top: y + s(30), right: left + s(320), bottom: y + s(48) }, theme.text_muted);
             let cm = config.color_mode.as_str();
-            draw_segmented(canvas, hdc, &mut hits, y + s(12), right, &[
+            draw_segmented_row(canvas, hdc, &mut hits, &mut y, tr(lang, "color_mode"), tr(lang, "color_mode_desc"), &[
                 (tr(lang, "mode_automatic"), cm == "automatic", PageAction::SetColorMode("automatic".into())),
                 (tr(lang, "mode_dark"), cm == "dark", PageAction::SetColorMode("dark".into())),
                 (tr(lang, "mode_light"), cm == "light", PageAction::SetColorMode("light".into())),
                 ("AMOLED", cm == "amoled", PageAction::SetColorMode("amoled".into())),
             ]);
-            y += s(62); divider(y); y += s(10);
+            divider(y); y += s(10);
 
-            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "interface_size"), RECT { left, top: y + s(8), right: left + s(260), bottom: y + s(30) }, theme.text_primary);
-            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "interface_size_desc"), RECT { left, top: y + s(30), right: left + s(320), bottom: y + s(48) }, theme.text_muted);
             let sc_opts: Vec<(&str, bool, PageAction)> = [
                 (90u32, "90%"), (100, "100%"), (110, "110%"), (125, "125%"), (150, "150%"),
             ].iter().map(|&(v, lbl)| (lbl, config.ui_scale_pct == v, PageAction::SetUiScale(v))).collect();
             let _ = UI_SCALE_OPTIONS;
-            draw_segmented(canvas, hdc, &mut hits, y + s(12), right, &sc_opts);
-            y += s(62); divider(y); y += s(6);
+            draw_segmented_row(canvas, hdc, &mut hits, &mut y, tr(lang, "interface_size"), tr(lang, "interface_size_desc"), &sc_opts);
+            divider(y); y += s(6);
 
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "compact_layout"), tr(lang, "compact_layout_desc"), config.compact_layout, PageAction::ToggleCompactLayout);
             y += s(60); divider(y); y += s(6);
@@ -856,24 +872,20 @@ pub fn paint_settings_page(
         }
         SettingsSection::Tabs => {
             let mode = config.effective_tab_layout();
-            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "tab_layout"), RECT { left, top: y + s(8), right: left + s(280), bottom: y + s(30) }, theme.text_primary);
-            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "tab_layout_desc"), RECT { left, top: y + s(30), right: right - s(290), bottom: y + s(48) }, theme.text_muted);
-            draw_segmented(canvas, hdc, &mut hits, y + s(12), right, &[
+            draw_segmented_row(canvas, hdc, &mut hits, &mut y, tr(lang, "tab_layout"), tr(lang, "tab_layout_desc"), &[
                 ("Safari", mode == "safari", PageAction::SetTabLayout("safari".into())),
                 (tr(lang, "layout_horizontal"), mode == "horizontal", PageAction::SetTabLayout("horizontal".into())),
                 (tr(lang, "layout_vertical"), mode == "vertical", PageAction::SetTabLayout("vertical".into())),
             ]);
-            y += s(62); divider(y); y += s(6);
+            divider(y); y += s(6);
 
             let vmode = config.effective_vertical_mode();
-            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "vtab_panel_mode"), RECT { left, top: y + s(8), right: right - s(290), bottom: y + s(30) }, theme.text_primary);
-            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "vtab_panel_mode_desc"), RECT { left, top: y + s(30), right: right - s(290), bottom: y + s(48) }, theme.text_muted);
-            draw_segmented(canvas, hdc, &mut hits, y + s(12), right, &[
+            draw_segmented_row(canvas, hdc, &mut hits, &mut y, tr(lang, "vtab_panel_mode"), tr(lang, "vtab_panel_mode_desc"), &[
                 (tr(lang, "vtab_always"), vmode == "always", PageAction::SetVerticalTabsMode("always".into())),
                 (tr(lang, "vtab_hover"), vmode == "hover", PageAction::SetVerticalTabsMode("hover".into())),
                 (tr(lang, "vtab_icons"), vmode == "icons", PageAction::SetVerticalTabsMode("icons".into())),
             ]);
-            y += s(62); divider(y); y += s(6);
+            divider(y); y += s(6);
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "restore_tabs_open"), tr(lang, "restore_tabs_open_desc"), config.restore_session, PageAction::ToggleRestoreSession);
             y += s(66);
 
@@ -889,27 +901,23 @@ pub fn paint_settings_page(
 
             draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "sleeping_tabs"), RECT { left, top: y, right, bottom: y + s(28) }, theme.text_primary);
             y += s(34);
-            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "put_tabs_sleep"), RECT { left, top: y + s(8), right: left + s(260), bottom: y + s(30) }, theme.text_primary);
-            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "put_tabs_sleep_desc"), RECT { left, top: y + s(30), right: left + s(260), bottom: y + s(48) }, theme.text_muted);
-            draw_segmented(canvas, hdc, &mut hits, y + s(12), right, &[
+            draw_segmented_row(canvas, hdc, &mut hits, &mut y, tr(lang, "put_tabs_sleep"), tr(lang, "put_tabs_sleep_desc"), &[
                 (&s15, config.sleep_after_secs == 15, PageAction::SetSleepAfter(15)),
                 (&s30, config.sleep_after_secs == 30, PageAction::SetSleepAfter(30)),
                 (&m1, config.sleep_after_secs == 60, PageAction::SetSleepAfter(60)),
                 (&m5, config.sleep_after_secs == 300, PageAction::SetSleepAfter(300)),
             ]);
             let _ = SLEEP_AFTER_OPTIONS;
-            y += s(62); divider(y); y += s(10);
+            divider(y); y += s(10);
 
-            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "unload_memory"), RECT { left, top: y + s(8), right: left + s(260), bottom: y + s(30) }, theme.text_primary);
-            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "unload_memory_desc"), RECT { left, top: y + s(30), right: left + s(280), bottom: y + s(48) }, theme.text_muted);
-            draw_segmented(canvas, hdc, &mut hits, y + s(12), right, &[
+            draw_segmented_row(canvas, hdc, &mut hits, &mut y, tr(lang, "unload_memory"), tr(lang, "unload_memory_desc"), &[
                 (tr(lang, "never"), config.unload_after_mins == 0, PageAction::SetUnloadAfter(0)),
                 (&m5, config.unload_after_mins == 5, PageAction::SetUnloadAfter(5)),
                 (&m15, config.unload_after_mins == 15, PageAction::SetUnloadAfter(15)),
                 (&m30, config.unload_after_mins == 30, PageAction::SetUnloadAfter(30)),
             ]);
             let _ = UNLOAD_AFTER_OPTIONS;
-            y += s(62); divider(y); y += s(10);
+            divider(y); y += s(10);
 
             draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "douse"), RECT { left, top: y + s(8), right: right - s(130), bottom: y + s(30) }, theme.text_primary);
             draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "douse_desc"), RECT { left, top: y + s(30), right: right - s(130), bottom: y + s(48) }, theme.text_muted);
@@ -948,16 +956,14 @@ pub fn paint_settings_page(
 
             draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "ember_tab"), RECT { left, top: y, right, bottom: y + s(28) }, theme.text_primary);
             y += s(34);
-            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "ember_burn_time"), RECT { left, top: y + s(8), right: left + s(240), bottom: y + s(30) }, theme.text_primary);
-            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "ember_burn_desc"), RECT { left, top: y + s(30), right: left + s(240), bottom: y + s(48) }, theme.text_muted);
-            draw_segmented(canvas, hdc, &mut hits, y + s(12), right, &[
+            draw_segmented_row(canvas, hdc, &mut hits, &mut y, tr(lang, "ember_burn_time"), tr(lang, "ember_burn_desc"), &[
                 (&m5, config.ember_timeout_mins == 5, PageAction::SetEmberTimeout(5)),
                 (&m10, config.ember_timeout_mins == 10, PageAction::SetEmberTimeout(10)),
                 (&m30, config.ember_timeout_mins == 30, PageAction::SetEmberTimeout(30)),
                 (tr(lang, "unit_1hour"), config.ember_timeout_mins == 60, PageAction::SetEmberTimeout(60)),
             ]);
             let _ = EMBER_TIMEOUT_OPTIONS;
-            y += s(62); divider(y); y += s(10);
+            divider(y); y += s(10);
 
             draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "open_ember_tab"), RECT { left, top: y + s(8), right: right - s(120), bottom: y + s(30) }, theme.text_primary);
             draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "open_ember_tab_desc"), RECT { left, top: y + s(30), right: right - s(120), bottom: y + s(48) }, theme.text_muted);
@@ -975,6 +981,8 @@ pub fn paint_settings_page(
         }
         SettingsSection::Privacy => {
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "block_ads_trackers"), &format!("{blocked_session} {} ({rule_count} {})", tr(lang, "requests_blocked_mid"), tr(lang, "rules_word")), config.adblock_enabled, PageAction::ToggleAdBlock);
+            y += s(60); divider(y); y += s(6);
+            draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "cosmetic_adblock"), tr(lang, "easylist_desc"), config.cosmetic_adblock, PageAction::ToggleCosmeticAdBlock);
             y += s(60); divider(y); y += s(6);
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "easylist_lbl"), tr(lang, "easylist_desc"), config.easylist_enabled, PageAction::ToggleEasyList);
             y += s(60); divider(y); y += s(6);
@@ -1085,16 +1093,14 @@ pub fn paint_settings_page(
             draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(106), top: y + s(34), right, bottom: y + s(68) }, tr(lang, "details_btn"), PageAction::ShowMemoryDetails);
             y += s(122);
 
-            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "memory_limit"), RECT { left, top: y + s(8), right: left + s(260), bottom: y + s(30) }, theme.text_primary);
-            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "memory_limit_desc"), RECT { left, top: y + s(30), right: left + s(300), bottom: y + s(48) }, theme.text_muted);
-            draw_segmented(canvas, hdc, &mut hits, y + s(12), right, &[
+            draw_segmented_row(canvas, hdc, &mut hits, &mut y, tr(lang, "memory_limit"), tr(lang, "memory_limit_desc"), &[
                 (tr(lang, "disable"), config.memory_limit_mb == 0, PageAction::SetMemoryLimit(0)),
                 ("500 MB", config.memory_limit_mb == 500, PageAction::SetMemoryLimit(500)),
                 ("800 MB", config.memory_limit_mb == 800, PageAction::SetMemoryLimit(800)),
                 ("1.5 GB", config.memory_limit_mb == 1500, PageAction::SetMemoryLimit(1500)),
             ]);
             let _ = MEMORY_LIMIT_OPTIONS;
-            y += s(62); divider(y); y += s(6);
+            divider(y); y += s(6);
 
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "reduce_ssd"), tr(lang, "reduce_ssd_desc"), config.reduce_ssd_writes, PageAction::ToggleReduceSsd);
             y += s(60); divider(y); y += s(6);

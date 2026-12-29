@@ -20,6 +20,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+    COREWEBVIEW2_PERMISSION_STATE_DENY,
     COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
@@ -34,7 +36,8 @@ use webview2_com::{
     FaviconChangedEventHandler, GetFaviconCompletedHandler,
     HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
+    ProfileAddBrowserExtensionCompletedHandler,
     SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
     ZoomFactorChangedEventHandler,
@@ -63,6 +66,7 @@ pub enum ScriptTag {
     MediaAction,
     MediaScan,
     CarbonMeasure,
+    SavePageHtml,
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +220,7 @@ pub struct EngineConfig {
     pub stop_autoplay: bool,
     pub reduce_ssd_writes: bool,
     pub ask_download_location: bool,
+    pub windows_notifications: bool,
     pub force_smooth_animations: bool,
     pub reduced_motion: bool,
     pub download_folder: String,
@@ -238,6 +243,7 @@ impl EngineConfig {
             stop_autoplay: cfg.stop_autoplay,
             reduce_ssd_writes: cfg.reduce_ssd_writes,
             ask_download_location: cfg.ask_download_location,
+            windows_notifications: cfg.windows_notifications,
             force_smooth_animations: cfg.force_smooth_animations,
             reduced_motion: cfg.reduced_motion,
             download_folder: cfg.effective_download_dir().to_string_lossy().to_string(),
@@ -309,22 +315,23 @@ pub struct WebViewManager {
     hwnd: HWND,
     storage: Storage,
     blocker: Rc<RefCell<Blocker>>,
-    cosmetic_enabled: bool,
+    cosmetic_enabled: Rc<RefCell<bool>>,
     anti_adblock_enabled: Rc<RefCell<bool>>,
     https_first: Rc<RefCell<bool>>,
     https_bypass_hosts: Rc<RefCell<HashSet<String>>>,
     pending_https_upgrades: Rc<RefCell<HashMap<u64, (String, String)>>>,
-    darken_websites: bool,
+    darken_websites: Rc<RefCell<bool>>,
     hardware_acceleration: bool,
     stop_autoplay: bool,
     reduce_ssd_writes: bool,
     ask_download_location: Rc<RefCell<bool>>,
+    windows_notifications: Rc<RefCell<bool>>,
     pending_download_prompts: Rc<RefCell<HashMap<u64, PendingDownloadPrompt>>>,
     next_dl_prompt_id: Rc<RefCell<u64>>,
     mem_cache: RefCell<(Option<std::time::Instant>, f64, f64)>,
     motion_prefs: Rc<RefCell<(bool, bool)>>,
     shortcut_map: Rc<RefCell<crate::shortcuts::ShortcutMap>>,
-    download_folder: String,
+    download_folder: Rc<RefCell<String>>,
     doh_provider: String,
     custom_doh_url: String,
     extensions_enabled: bool,
@@ -361,22 +368,23 @@ impl WebViewManager {
             hwnd,
             storage,
             blocker: Rc::new(RefCell::new(blocker)),
-            cosmetic_enabled: cfg.cosmetic_adblock,
+            cosmetic_enabled: Rc::new(RefCell::new(cfg.cosmetic_adblock)),
             anti_adblock_enabled: Rc::new(RefCell::new(cfg.anti_adblock_dismiss)),
             https_first: Rc::new(RefCell::new(cfg.https_first)),
             https_bypass_hosts: Rc::new(RefCell::new(HashSet::new())),
             pending_https_upgrades: Rc::new(RefCell::new(HashMap::new())),
-            darken_websites: cfg.darken_websites,
+            darken_websites: Rc::new(RefCell::new(cfg.darken_websites)),
             hardware_acceleration: cfg.hardware_acceleration,
             stop_autoplay: cfg.stop_autoplay,
             reduce_ssd_writes: cfg.reduce_ssd_writes,
             ask_download_location: Rc::new(RefCell::new(cfg.ask_download_location)),
+            windows_notifications: Rc::new(RefCell::new(cfg.windows_notifications)),
             pending_download_prompts: Rc::new(RefCell::new(HashMap::new())),
             next_dl_prompt_id: Rc::new(RefCell::new(1)),
             mem_cache: RefCell::new((None, 0.0, 0.0)),
             motion_prefs: Rc::new(RefCell::new((cfg.force_smooth_animations, cfg.reduced_motion))),
             shortcut_map: Rc::new(RefCell::new(crate::shortcuts::ShortcutMap::default())),
-            download_folder: cfg.download_folder,
+            download_folder: Rc::new(RefCell::new(cfg.download_folder)),
             doh_provider: cfg.doh_provider,
             custom_doh_url: cfg.custom_doh_url,
             extensions_enabled: cfg.extensions_enabled,
@@ -423,6 +431,17 @@ impl WebViewManager {
                 let _ = ext.Enable(enabled, &cb);
             }
         }
+        if !enabled {
+            let clear_js = HSTRING::from(
+                "document.getElementById('kryon-cosmetic-style')?.remove();document.getElementById('kryon-site-cosmetic')?.remove();window.__kryonAntiAdblockEnabled=false;",
+            );
+            for tc in self.controllers.borrow().values() {
+                let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+                unsafe {
+                    let _ = tc.webview.ExecuteScript(&clear_js, &noop);
+                }
+            }
+        }
     }
 
     pub fn reload_shield_rules_and_extension(&mut self) {
@@ -456,8 +475,50 @@ impl WebViewManager {
         }
     }
 
-    pub fn set_darken_websites(&mut self, enabled: bool) {
-        self.darken_websites = enabled;
+    pub fn set_darken_websites(&self, enabled: bool) {
+        *self.darken_websites.borrow_mut() = enabled;
+        let js = HSTRING::from(if enabled {
+            DARKEN_CSS_JS
+        } else {
+            "document.getElementById('kryon-darken-style')?.remove();"
+        });
+        for tc in self.controllers.borrow().values() {
+            let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+            unsafe {
+                let _ = tc.webview.ExecuteScript(&js, &noop);
+            }
+        }
+    }
+
+    pub fn set_next_download_id(&self, next_id: u64) {
+        *self.next_download_id.borrow_mut() = next_id.max(1);
+    }
+
+    pub fn set_windows_notifications(&self, enabled: bool) {
+        *self.windows_notifications.borrow_mut() = enabled;
+    }
+
+    pub fn set_doh(&mut self, provider: String, custom_url: String) {
+        self.doh_provider = provider;
+        self.custom_doh_url = custom_url;
+    }
+
+    pub fn set_hardware_acceleration(&mut self, enabled: bool) {
+        self.hardware_acceleration = enabled;
+    }
+
+    pub fn set_language(&mut self, lang: String) {
+        self.language = lang;
+    }
+
+    pub fn set_extensions_enabled(&mut self, enabled: bool) {
+        self.extensions_enabled = enabled;
+        for ext in self.loaded_extensions.borrow().values() {
+            let cb = BrowserExtensionEnableCompletedHandler::create(Box::new(|_hr| Ok(())));
+            unsafe {
+                let _ = ext.Enable(enabled, &cb);
+            }
+        }
     }
 
     pub fn set_motion_prefs(&mut self, force_smooth: bool, reduced_motion: bool) {
@@ -575,8 +636,8 @@ impl WebViewManager {
         }
     }
 
-    pub fn set_download_folder(&mut self, folder: String) {
-        self.download_folder = folder;
+    pub fn set_download_folder(&self, folder: String) {
+        *self.download_folder.borrow_mut() = folder;
     }
 
     pub fn set_zoom(&self, tab_id: u64, factor: f64) {
@@ -620,8 +681,20 @@ impl WebViewManager {
         count
     }
 
-    pub fn set_cosmetic_enabled(&mut self, enabled: bool) {
-        self.cosmetic_enabled = enabled;
+    pub fn set_cosmetic_enabled(&self, enabled: bool) {
+        *self.cosmetic_enabled.borrow_mut() = enabled;
+        let active = enabled && self.blocker.borrow().enabled;
+        let js = HSTRING::from(if active {
+            COSMETIC_JS
+        } else {
+            "document.getElementById('kryon-cosmetic-style')?.remove();document.getElementById('kryon-site-cosmetic')?.remove();"
+        });
+        for tc in self.controllers.borrow().values() {
+            let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+            unsafe {
+                let _ = tc.webview.ExecuteScript(&js, &noop);
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -1538,15 +1611,16 @@ impl WebViewManager {
         let env_for_block = env.clone();
         let initial_url = url.to_string();
         let bg_color = self.bg_color;
-        let cosmetic_enabled = self.cosmetic_enabled;
-        let darken_websites = self.darken_websites;
+        let cosmetic_enabled = Rc::clone(&self.cosmetic_enabled);
+        let darken_websites = Rc::clone(&self.darken_websites);
         let motion_prefs = Rc::clone(&self.motion_prefs);
         let shortcut_map = Rc::clone(&self.shortcut_map);
         let anti_adblock_enabled = Rc::clone(&self.anti_adblock_enabled);
         let https_first = Rc::clone(&self.https_first);
         let https_bypass_hosts = Rc::clone(&self.https_bypass_hosts);
         let pending_https_upgrades = Rc::clone(&self.pending_https_upgrades);
-        let dl_folder = self.download_folder.clone();
+        let dl_folder = Rc::clone(&self.download_folder);
+        let windows_notifications = Rc::clone(&self.windows_notifications);
         let extensions_enabled = self.extensions_enabled;
         let extensions_loaded = Rc::clone(&self.extensions_loaded);
         let loaded_extensions = Rc::clone(&self.loaded_extensions);
@@ -1610,36 +1684,6 @@ impl WebViewManager {
                     }
                 }
 
-                // Inject clean-room cosmetic & video ad shield script
-                if cosmetic_enabled && blocker.borrow().enabled {
-                    let js_w = HSTRING::from(COSMETIC_JS);
-                    let noop =
-                        AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
-                            |_hr, _id| Ok(()),
-                        ));
-                    unsafe {
-                        let _ = webview.AddScriptToExecuteOnDocumentCreated(&js_w, &noop);
-                    }
-                }
-
-                // Inject anti-adblock overlay dismisser script
-                if *anti_adblock_enabled.borrow() && blocker.borrow().enabled {
-                    let js_w = HSTRING::from(ANTI_ADBLOCK_JS);
-                    let noop =
-                        AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
-                            |_hr, _id| Ok(()),
-                        ));
-                    unsafe {
-                        let _ = webview.AddScriptToExecuteOnDocumentCreated(&js_w, &noop);
-                    }
-                }
-
-                if darken_websites {
-                    let js_w = HSTRING::from(DARKEN_CSS_JS);
-                    let noop = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_hr, _id| Ok(())));
-                    unsafe { let _ = webview.AddScriptToExecuteOnDocumentCreated(&js_w, &noop); }
-                }
-
                 // Built-in Firefox-style JSON pretty-print viewer
                 {
                     let js_w = HSTRING::from(JSON_VIEWER_JS);
@@ -1690,6 +1734,10 @@ impl WebViewManager {
                     &pending_download_prompts,
                     &next_dl_prompt_id,
                     &dl_folder,
+                    &cosmetic_enabled,
+                    &anti_adblock_enabled,
+                    &darken_websites,
+                    &windows_notifications,
                     &motion_prefs,
                     &shortcut_map,
                     &https_first,
@@ -1861,7 +1909,11 @@ fn attach_handlers(
     ask_download_location: &Rc<RefCell<bool>>,
     pending_download_prompts: &Rc<RefCell<HashMap<u64, PendingDownloadPrompt>>>,
     next_dl_prompt_id: &Rc<RefCell<u64>>,
-    download_folder: &str,
+    download_folder: &Rc<RefCell<String>>,
+    cosmetic_enabled: &Rc<RefCell<bool>>,
+    anti_adblock_enabled: &Rc<RefCell<bool>>,
+    darken_websites: &Rc<RefCell<bool>>,
+    windows_notifications: &Rc<RefCell<bool>>,
     motion_prefs: &Rc<RefCell<(bool, bool)>>,
     shortcut_map: &Rc<RefCell<crate::shortcuts::ShortcutMap>>,
     https_first: &Rc<RefCell<bool>>,
@@ -1899,7 +1951,21 @@ fn attach_handlers(
                         }
                     }
                     if *https_first.borrow() {
-                        if let Some((https_url, host_lower)) =
+                        let mut redirected = windows::core::BOOL(0);
+                        let is_redir = args.IsRedirected(&mut redirected).is_ok() && redirected.as_bool();
+                        if is_redir && url.len() >= 8 && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+                            let host_opt = crate::blocker::extract_host(&url).map(|h| h.to_ascii_lowercase());
+                            if let Some(ref h) = host_opt {
+                                let matches_pending = pending_https_upgrades
+                                    .borrow()
+                                    .get(&tab_id)
+                                    .is_some_and(|(ph, _)| ph == h);
+                                if matches_pending {
+                                    pending_https_upgrades.borrow_mut().remove(&tab_id);
+                                    https_bypass_hosts.borrow_mut().insert(h.clone());
+                                }
+                            }
+                        } else if let Some((https_url, host_lower)) =
                             upgrade_http_to_https_if_eligible(&url, &https_bypass_hosts.borrow())
                         {
                             if let Some(wv) = sender {
@@ -1928,6 +1994,9 @@ fn attach_handlers(
         let events = Rc::clone(events);
         let motion_prefs = Rc::clone(motion_prefs);
         let site_blocker = Rc::clone(blocker);
+        let cosmetic_enabled = Rc::clone(cosmetic_enabled);
+        let anti_adblock_enabled = Rc::clone(anti_adblock_enabled);
+        let darken_websites = Rc::clone(darken_websites);
         let https_bypass_hosts = Rc::clone(https_bypass_hosts);
         let pending_https_upgrades = Rc::clone(pending_https_upgrades);
         let h = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
@@ -1943,17 +2012,20 @@ fn attach_handlers(
                     let _ = args.WebErrorStatus(&mut err_status);
                 }
             }
-            if let Some((host_lower, orig_http_url)) =
-                pending_https_upgrades.borrow_mut().remove(&tab_id)
-            {
-                if !nav_ok && err_status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
-                    https_bypass_hosts.borrow_mut().insert(host_lower);
-                    if let Some(wv) = sender {
-                        let fallback = HSTRING::from(&orig_http_url);
-                        unsafe {
-                            let _ = wv.Navigate(&fallback);
+            // Do NOT discard pending_https_upgrades on OPERATION_CANCELED fired by canceling the HTTP request!
+            if err_status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                if let Some((host_lower, orig_http_url)) =
+                    pending_https_upgrades.borrow_mut().remove(&tab_id)
+                {
+                    if !nav_ok {
+                        https_bypass_hosts.borrow_mut().insert(host_lower);
+                        if let Some(wv) = sender {
+                            let fallback = HSTRING::from(&orig_http_url);
+                            unsafe {
+                                let _ = wv.Navigate(&fallback);
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
                     }
                 }
             }
@@ -1962,17 +2034,35 @@ fn attach_handlers(
                 apply_motion_cdp(&wv, fs, rm);
                 request_favicon(&wv, hwnd, tab_id, &events);
                 unsafe {
+                    let blocker_on = site_blocker.borrow().enabled;
+                    if *cosmetic_enabled.borrow() && blocker_on {
+                        let js_w = HSTRING::from(COSMETIC_JS);
+                        let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+                        let _ = wv.ExecuteScript(&js_w, &noop);
+                    }
+                    if *anti_adblock_enabled.borrow() && blocker_on {
+                        let js_w = HSTRING::from(ANTI_ADBLOCK_JS);
+                        let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+                        let _ = wv.ExecuteScript(&js_w, &noop);
+                    }
+                    if *darken_websites.borrow() {
+                        let js_w = HSTRING::from(DARKEN_CSS_JS);
+                        let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+                        let _ = wv.ExecuteScript(&js_w, &noop);
+                    }
                     let mut uri = PWSTR::null();
                     if wv.Source(&mut uri).is_ok() {
                         let page_url = pwstr_to_string(uri);
-                        if let Some(css) = site_blocker.borrow().site_cosmetic_css(&page_url) {
-                            if let Ok(css_json) = serde_json::to_string(&css) {
-                                let js = format!(
-                                    "(() => {{ let s = document.getElementById('kryon-site-cosmetic'); if (!s) {{ s = document.createElement('style'); s.id = 'kryon-site-cosmetic'; (document.head || document.documentElement).appendChild(s); }} s.textContent = {css_json}; }})()"
-                                );
-                                let js_w = HSTRING::from(js);
-                                let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
-                                let _ = wv.ExecuteScript(&js_w, &noop);
+                        if *cosmetic_enabled.borrow() && blocker_on {
+                            if let Some(css) = site_blocker.borrow().site_cosmetic_css(&page_url) {
+                                if let Ok(css_json) = serde_json::to_string(&css) {
+                                    let js = format!(
+                                        "(() => {{ let s = document.getElementById('kryon-site-cosmetic'); if (!s) {{ s = document.createElement('style'); s.id = 'kryon-site-cosmetic'; (document.head || document.documentElement).appendChild(s); }} s.textContent = {css_json}; }})()"
+                                    );
+                                    let js_w = HSTRING::from(js);
+                                    let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+                                    let _ = wv.ExecuteScript(&js_w, &noop);
+                                }
                             }
                         }
                         if nav_ok && !page_url.is_empty() && !crate::config::is_internal_url(&page_url) {
@@ -2135,6 +2225,27 @@ fn attach_handlers(
         }
     }
 
+    // Web notification permission enforcement
+    {
+        let notif_flag = Rc::clone(windows_notifications);
+        let h = PermissionRequestedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else { return Ok(()) };
+            unsafe {
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+                if args.PermissionKind(&mut kind).is_ok()
+                    && kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
+                    && !*notif_flag.borrow()
+                {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.add_PermissionRequested(&h, &mut token);
+        }
+    }
+
     // NewWindowRequested -> open as new tab
     {
         let events = Rc::clone(events);
@@ -2200,9 +2311,10 @@ fn attach_handlers(
         let ask_download_location = Rc::clone(ask_download_location);
         let pending_download_prompts = Rc::clone(pending_download_prompts);
         let next_dl_prompt_id = Rc::clone(next_dl_prompt_id);
-        let dl_dir = download_folder.to_string();
+        let dl_dir_ref = Rc::clone(download_folder);
         let h = DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
             let Some(args) = args else { return Ok(()) };
+            let dl_dir = dl_dir_ref.borrow().clone();
             unsafe {
                 let _ = args.SetHandled(true);
                 let mut orig_str = String::new();
@@ -2829,9 +2941,17 @@ unsafe fn attach_download_operation(
     let _ = op.add_BytesReceivedChanged(&bh, &mut t1);
 
     let ev_state = Rc::clone(events);
+    let dls_cleanup = Rc::clone(downloads);
     let sh = StateChangedEventHandler::create(Box::new(move |s, _a| {
         if let Some(op_s) = s {
             emit_download_update(hwnd, dl_id, &op_s, &ev_state);
+            let mut st = COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+            if op_s.State(&mut st).is_ok()
+                && (st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                    || st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED)
+            {
+                dls_cleanup.borrow_mut().remove(&dl_id);
+            }
         }
         Ok(())
     }));

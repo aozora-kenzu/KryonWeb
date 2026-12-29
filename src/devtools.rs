@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, LoadImageW, SendMessageW,
-    HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, WM_SETICON,
+    HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, WM_SETICON,
 };
 
 struct DevToolsThemeCtx {
@@ -82,7 +82,7 @@ pub fn apply_devtools_window_theme(dark: bool) {
                     IMAGE_ICON,
                     0,
                     0,
-                    LR_DEFAULTSIZE,
+                    LR_DEFAULTSIZE | LR_SHARED,
                 )
                 .ok()
                 .map(|h| HICON(h.0))
