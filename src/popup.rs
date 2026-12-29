@@ -18,8 +18,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, GetDC, GetMonitorInfoW, InvalidateRect,
+    MonitorFromPoint, ReleaseDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE};
@@ -2311,8 +2311,24 @@ impl TooltipWindow {
             return;
         }
         let s = |v: i32| scale(v, dpi);
-        let tw = ((text.chars().count() as i32) * s(6) + s(24)).clamp(s(64), s(300));
         let th = s(26);
+        let mut tw = ((text.chars().count() as i32) * s(6) + s(24)).clamp(s(56), s(360));
+        unsafe {
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut TooltipPaintState;
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if st.dpi != dpi {
+                    st.dpi = dpi;
+                    st.assets.rebuild_fonts(dpi);
+                }
+                let hdc = GetDC(Some(self.hwnd));
+                if !hdc.is_invalid() {
+                    let measured = crate::brand_ui::measure_text_width(hdc, st.assets.font_badge, text);
+                    let _ = ReleaseDC(Some(self.hwnd), hdc);
+                    tw = (measured + s(20)).clamp(s(56), s(360));
+                }
+            }
+        }
         let mut x = screen_x;
         let mut y = screen_y;
         unsafe {
@@ -2330,10 +2346,6 @@ impl TooltipWindow {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut TooltipPaintState;
             if !ptr.is_null() {
                 let st = &mut *ptr;
-                if st.dpi != dpi {
-                    st.dpi = dpi;
-                    st.assets.rebuild_fonts(dpi);
-                }
                 st.text = text.to_string();
                 st.theme = theme;
             }

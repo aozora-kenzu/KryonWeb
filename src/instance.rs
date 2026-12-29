@@ -72,6 +72,15 @@ impl Drop for SingleInstance {
     }
 }
 
+pub fn is_instance_running(storage_root: &Path) -> bool {
+    let class_name = HSTRING::from(main_window_class_for(storage_root));
+    unsafe {
+        FindWindowW(&class_name, None)
+            .map(|h| !h.is_invalid())
+            .unwrap_or(false)
+    }
+}
+
 /// Forward a URL opened from outside the app (e.g. Default Browser link click)
 /// to an already-running browser window for the same `storage_root`.
 /// Returns `true` if the URL was handed off to an existing window.

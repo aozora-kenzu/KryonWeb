@@ -38,6 +38,7 @@ use webview2_com::{
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
     ProfileAddBrowserExtensionCompletedHandler,
+    ProfileGetBrowserExtensionsCompletedHandler,
     SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
     ZoomFactorChangedEventHandler,
@@ -229,6 +230,7 @@ pub struct EngineConfig {
     pub extensions_enabled: bool,
     pub language: String,
     pub extension_paths: Vec<String>,
+    pub disabled_extension_ids: Vec<String>,
 }
 
 impl EngineConfig {
@@ -252,6 +254,7 @@ impl EngineConfig {
             extensions_enabled: cfg.extensions_enabled,
             language: cfg.language.clone(),
             extension_paths,
+            disabled_extension_ids: Vec::new(),
         }
     }
 }
@@ -337,6 +340,7 @@ pub struct WebViewManager {
     extensions_enabled: bool,
     language: String,
     startup_extensions: Vec<String>,
+    disabled_extension_ids: Vec<String>,
     extensions_loaded: Rc<RefCell<bool>>,
     loaded_extensions: Rc<RefCell<HashMap<String, ICoreWebView2BrowserExtension>>>,
     shield_loaded: Rc<RefCell<bool>>,
@@ -352,7 +356,7 @@ pub struct WebViewManager {
     pending_ext_popup: Option<PendingExtPopup>,
     downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
     next_download_id: Rc<RefCell<u64>>,
-    pending: HashMap<u64, PendingNav>,
+    pending: Rc<RefCell<HashMap<u64, PendingNav>>>,
     creating: Rc<RefCell<HashMap<u64, bool>>>,
     active_visible_tab: Rc<RefCell<Option<u64>>>,
     latest_bounds: Rc<RefCell<RECT>>,
@@ -390,6 +394,7 @@ impl WebViewManager {
             extensions_enabled: cfg.extensions_enabled,
             language: cfg.language,
             startup_extensions: cfg.extension_paths,
+            disabled_extension_ids: cfg.disabled_extension_ids,
             extensions_loaded: Rc::new(RefCell::new(false)),
             loaded_extensions: Rc::new(RefCell::new(HashMap::new())),
             shield_loaded: Rc::new(RefCell::new(false)),
@@ -405,7 +410,7 @@ impl WebViewManager {
             pending_ext_popup: None,
             downloads: Rc::new(RefCell::new(HashMap::new())),
             next_download_id: Rc::new(RefCell::new(1)),
-            pending: HashMap::new(),
+            pending: Rc::new(RefCell::new(HashMap::new())),
             creating: Rc::new(RefCell::new(HashMap::new())),
             active_visible_tab: Rc::new(RefCell::new(None)),
             latest_bounds: Rc::new(RefCell::new(RECT::default())),
@@ -741,12 +746,14 @@ impl WebViewManager {
         *self.active_visible_tab.borrow_mut() = active_tab_id;
         let ready_ids: Vec<u64> = self
             .pending
+            .borrow()
             .iter()
             .filter(|(_, p)| p.is_private == is_private)
             .map(|(id, _)| *id)
             .collect();
         for tab_id in ready_ids {
-            if let Some(nav) = self.pending.remove(&tab_id) {
+            let nav_opt = self.pending.borrow_mut().remove(&tab_id);
+            if let Some(nav) = nav_opt {
                 self.create_controller(tab_id, &nav.url, nav.is_private, bounds);
             }
         }
@@ -803,7 +810,7 @@ impl WebViewManager {
         }
 
         if self.creating.borrow().contains_key(&tab_id) {
-            self.pending.insert(
+            self.pending.borrow_mut().insert(
                 tab_id,
                 PendingNav {
                     url: url.to_string(),
@@ -823,7 +830,7 @@ impl WebViewManager {
         if env_ready {
             self.create_controller(tab_id, url, is_private, bounds);
         } else {
-            self.pending.insert(
+            self.pending.borrow_mut().insert(
                 tab_id,
                 PendingNav {
                     url: url.to_string(),
@@ -865,7 +872,7 @@ impl WebViewManager {
 
     pub fn resize_active(&mut self, active_tab_id: u64, bounds: RECT) {
         *self.latest_bounds.borrow_mut() = bounds;
-        for p in self.pending.values_mut() {
+        for p in self.pending.borrow_mut().values_mut() {
             p.bounds = bounds;
         }
         if let Some(tc) = self.controllers.borrow().get(&active_tab_id) {
@@ -1194,7 +1201,7 @@ impl WebViewManager {
     }
 
     pub fn close_tab(&mut self, tab_id: u64) {
-        self.pending.remove(&tab_id);
+        self.pending.borrow_mut().remove(&tab_id);
         self.creating.borrow_mut().remove(&tab_id);
         self.pending_https_upgrades.borrow_mut().remove(&tab_id);
         if *self.active_visible_tab.borrow() == Some(tab_id) {
@@ -1213,7 +1220,7 @@ impl WebViewManager {
 
     pub fn close_all(&mut self) {
         self.close_extension_popup();
-        self.pending.clear();
+        self.pending.borrow_mut().clear();
         self.downloads.borrow_mut().clear();
         let drained: Vec<TabController> = self
             .controllers
@@ -1605,6 +1612,7 @@ impl WebViewManager {
         let ask_download_location = Rc::clone(&self.ask_download_location);
         let pending_download_prompts = Rc::clone(&self.pending_download_prompts);
         let next_dl_prompt_id = Rc::clone(&self.next_dl_prompt_id);
+        let pending = Rc::clone(&self.pending);
         let creating = Rc::clone(&self.creating);
         let active_visible_tab = Rc::clone(&self.active_visible_tab);
         let latest_bounds = Rc::clone(&self.latest_bounds);
@@ -1628,6 +1636,7 @@ impl WebViewManager {
         let shield_extension = Rc::clone(&self.shield_extension);
         let shield_dir = self.storage.shield_dir();
         let startup_exts = self.startup_extensions.clone();
+        let disabled_ext_ids = self.disabled_extension_ids.clone();
         let webapp_scope_url = self.webapp_scope_url.clone();
 
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
@@ -1715,6 +1724,22 @@ impl WebViewManager {
                     for ext_path in &startup_exts {
                         load_extension_on_webview(&webview, ext_path, hwnd, &events, &loaded_extensions);
                     }
+                    reconcile_profile_extensions(
+                        &webview,
+                        blocker.borrow().enabled,
+                        extensions_enabled,
+                        &disabled_ext_ids,
+                        &shield_extension,
+                    );
+                } else if !is_private && !extensions_enabled && !*extensions_loaded.borrow() {
+                    *extensions_loaded.borrow_mut() = true;
+                    reconcile_profile_extensions(
+                        &webview,
+                        blocker.borrow().enabled,
+                        false,
+                        &disabled_ext_ids,
+                        &shield_extension,
+                    );
                 }
 
                 let (fs, rm) = *motion_prefs.borrow();
@@ -1747,7 +1772,21 @@ impl WebViewManager {
                     &events,
                 );
 
-                let wide_url = HSTRING::from(&initial_url);
+                let nav_url = if let Some(latest) = pending.borrow_mut().remove(&tab_id) {
+                    let cur_b = *latest_bounds.borrow();
+                    if (cur_b.right <= cur_b.left || cur_b.bottom <= cur_b.top)
+                        && latest.bounds.right > latest.bounds.left
+                        && latest.bounds.bottom > latest.bounds.top
+                    {
+                        unsafe {
+                            let _ = controller.SetBounds(latest.bounds);
+                        }
+                    }
+                    latest.url
+                } else {
+                    initial_url
+                };
+                let wide_url = HSTRING::from(&nav_url);
                 unsafe {
                     let _ = webview.Navigate(&wide_url);
                 }
@@ -1895,6 +1934,72 @@ fn load_extension_on_webview(
     }
 }
 
+fn reconcile_profile_extensions(
+    webview: &ICoreWebView2,
+    blocker_enabled: bool,
+    extensions_enabled: bool,
+    disabled_runtime_ids: &[String],
+    shield_slot: &Rc<RefCell<Option<ICoreWebView2BrowserExtension>>>,
+) {
+    if let Ok(wv13) = webview.cast::<ICoreWebView2_13>() {
+        unsafe {
+            if let Ok(profile) = wv13.Profile() {
+                if let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() {
+                    let slot = Rc::clone(shield_slot);
+                    let disabled_ids = disabled_runtime_ids.to_vec();
+                    let cb = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
+                        move |hr, list_opt| {
+                            if hr.is_err() {
+                                return Ok(());
+                            }
+                            let Some(list) = list_opt else {
+                                return Ok(());
+                            };
+                            let mut count = 0u32;
+                            if list.Count(&mut count).is_err() {
+                                return Ok(());
+                            }
+                            for i in 0..count {
+                                let Ok(ext) = list.GetValueAtIndex(i) else {
+                                    continue;
+                                };
+                                let mut name_pw = PWSTR::null();
+                                let name = if ext.Name(&mut name_pw).is_ok() {
+                                    pwstr_to_string(name_pw)
+                                } else {
+                                    String::new()
+                                };
+                                let mut id_pw = PWSTR::null();
+                                let id = if ext.Id(&mut id_pw).is_ok() {
+                                    pwstr_to_string(id_pw)
+                                } else {
+                                    String::new()
+                                };
+                                if name == "KryonWeb Shield" {
+                                    *slot.borrow_mut() = Some(ext.clone());
+                                    let en_cb = BrowserExtensionEnableCompletedHandler::create(
+                                        Box::new(|_hr| Ok(())),
+                                    );
+                                    let _ = ext.Enable(blocker_enabled, &en_cb);
+                                } else if !extensions_enabled
+                                    || (!id.is_empty() && disabled_ids.iter().any(|d| d == &id))
+                                {
+                                    let en_cb = BrowserExtensionEnableCompletedHandler::create(
+                                        Box::new(|_hr| Ok(())),
+                                    );
+                                    let _ = ext.Enable(false, &en_cb);
+                                }
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let _ = p7.GetBrowserExtensions(&cb);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attach_handlers(
     hwnd: HWND,
@@ -1923,6 +2028,8 @@ fn attach_handlers(
     events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
 ) {
     let mut token = 0i64;
+    let seen_media: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
+    let last_source: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
 
     // NavigationStarting
     {
@@ -1930,6 +2037,7 @@ fn attach_handlers(
         let https_first = Rc::clone(https_first);
         let https_bypass_hosts = Rc::clone(https_bypass_hosts);
         let pending_https_upgrades = Rc::clone(pending_https_upgrades);
+        let seen_media_nav = Rc::clone(&seen_media);
         let h = NavigationStartingEventHandler::create(Box::new(move |sender, args| {
             let Some(args) = args else { return Ok(()) };
             let mut uri = PWSTR::null();
@@ -1978,6 +2086,11 @@ fn attach_handlers(
                                 return Ok(());
                             }
                         }
+                    }
+                    let mut redir_flag = windows::core::BOOL(0);
+                    let is_redir_nav = args.IsRedirected(&mut redir_flag).is_ok() && redir_flag.as_bool();
+                    if !is_redir_nav {
+                        seen_media_nav.borrow_mut().clear();
                     }
                     push_event(&events, hwnd, WebViewEvent::NavigationStarting { tab_id, url });
                 }
@@ -2128,12 +2241,23 @@ fn attach_handlers(
     // SourceChanged
     {
         let events = Rc::clone(events);
+        let seen_media_sc = Rc::clone(&seen_media);
+        let last_source_sc = Rc::clone(&last_source);
         let h = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
             if let Some(wv) = sender {
                 let mut uri = PWSTR::null();
                 unsafe {
                     if wv.Source(&mut uri).is_ok() {
                         let url = pwstr_to_string(uri);
+                        let base = url.split('#').next().unwrap_or(&url);
+                        {
+                            let mut prev = last_source_sc.borrow_mut();
+                            if prev.as_str() != base {
+                                prev.clear();
+                                prev.push_str(base);
+                                seen_media_sc.borrow_mut().clear();
+                            }
+                        }
                         push_event(&events, hwnd, WebViewEvent::SourceChanged { tab_id, url });
                     }
                 }
@@ -2561,6 +2685,7 @@ fn attach_handlers(
         let events = Rc::clone(events);
         let blocker = Rc::clone(blocker);
         let env_clone = env.clone();
+        let seen_media_wr = Rc::clone(&seen_media);
         let h: ICoreWebView2WebResourceRequestedEventHandler =
             WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -2591,7 +2716,13 @@ fn attach_handlers(
                     }
                 } else if let Some(url) = req_url {
                     if let Some(item) = crate::media::classify_media_url(&url) {
-                        push_event(&events, hwnd, WebViewEvent::MediaDetected { tab_id, item });
+                        let mut seen = seen_media_wr.borrow_mut();
+                        if seen.len() > 128 {
+                            seen.clear();
+                        }
+                        if seen.insert(item.url.clone()) {
+                            push_event(&events, hwnd, WebViewEvent::MediaDetected { tab_id, item });
+                        }
                     }
                 }
                 Ok(())

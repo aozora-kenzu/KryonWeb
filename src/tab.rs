@@ -214,11 +214,36 @@ impl TabManager {
 
     pub fn duplicate_tab(&mut self, index: usize) -> Option<u64> {
         let src = self.tabs.get(index)?.clone();
-        let id = self.new_tab(src.url, src.is_private);
-        if let Some(t) = self.by_id_mut(id) {
-            t.title = src.title;
-            t.group_id = src.group_id;
-        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let is_pinned = src.is_pinned;
+        let insert_idx = if is_pinned {
+            self.pinned_count()
+        } else {
+            (index + 1).min(self.tabs.len())
+        };
+        let group_id = if is_pinned { None } else { src.group_id };
+        self.tabs.insert(
+            insert_idx,
+            Tab {
+                id,
+                title: src.title,
+                url: src.url,
+                is_loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+                is_private: src.is_private,
+                is_pinned: false,
+                group_id,
+                is_playing_audio: false,
+                is_muted: false,
+                is_sleeping: false,
+                blocked_count: 0,
+                last_active_epoch: now_epoch(),
+                zoom_pct: src.zoom_pct,
+            },
+        );
+        self.active_index = insert_idx;
         Some(id)
     }
 
@@ -348,6 +373,7 @@ impl TabManager {
         if !self.tabs.is_empty() {
             self.tabs[self.active_index].last_active_epoch = now_epoch();
             self.active_index = (self.active_index + 1) % self.tabs.len();
+            self.tabs[self.active_index].is_sleeping = false;
             self.tabs[self.active_index].last_active_epoch = now_epoch();
         }
     }
@@ -356,6 +382,7 @@ impl TabManager {
         if !self.tabs.is_empty() {
             self.tabs[self.active_index].last_active_epoch = now_epoch();
             self.active_index = (self.active_index + self.tabs.len() - 1) % self.tabs.len();
+            self.tabs[self.active_index].is_sleeping = false;
             self.tabs[self.active_index].last_active_epoch = now_epoch();
         }
     }
@@ -383,6 +410,8 @@ impl TabManager {
         }
         pinned.extend(unpinned);
         self.tabs = pinned;
+        self.groups
+            .retain(|g| self.tabs.iter().any(|t| t.group_id == Some(g.id)));
         self.active_index = self.find_index_by_id(active_id).unwrap_or(0);
         let _ = tab_id;
     }
@@ -551,6 +580,7 @@ impl TabManager {
             (pin_count, self.tabs.len())
         };
 
+        let orig_group = self.tabs[from_idx].group_id;
         let mut tab = self.tabs.remove(from_idx);
         let mut insert_at = if to_idx > from_idx {
             to_idx.saturating_sub(1)
@@ -588,7 +618,7 @@ impl TabManager {
             }
         }
 
-        let changed = insert_at != from_idx || self.tabs.len() + 1 > from_idx;
+        let changed = insert_at != from_idx || tab.group_id != orig_group;
         self.tabs.insert(insert_at, tab);
         self.groups
             .retain(|g| self.tabs.iter().any(|t| t.group_id == Some(g.id)));
@@ -965,5 +995,42 @@ mod tests {
         mgr.ungroup(gid);
         assert!(mgr.groups().is_empty());
         assert!(mgr.tabs().iter().all(|t| t.group_id.is_none()));
+    }
+
+    #[test]
+    fn duplicate_pin_wake_and_noop_move_behave_cleanly() {
+        let mut mgr = TabManager::new(Some("https://a.test".to_string()));
+        let a = mgr.tabs()[0].id;
+        let b = mgr.new_tab("https://b.test".to_string(), false);
+        let gid = mgr.create_group("Solo".to_string(), 0);
+        mgr.assign_group(0, Some(gid));
+
+        // Duplicate keeps tab inside group and contiguous right after source
+        let dup = mgr.duplicate_tab(0).expect("dup");
+        assert_eq!(mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, dup, b]);
+        assert_eq!(mgr.group_tab_range(gid), Some((0, 2)));
+
+        // Pinning last member of a group prunes the empty group
+        let solo_gid = mgr.create_group("Temp".to_string(), 1);
+        mgr.assign_group(2, Some(solo_gid));
+        assert_eq!(mgr.groups().len(), 2);
+        mgr.toggle_pin(2);
+        assert!(mgr.group_by_id(solo_gid).is_none());
+
+        // No-op move returns false
+        assert!(!mgr.move_tab(1, 1, Some(Some(gid))));
+
+        // next_tab and prev_tab wake sleeping tabs
+        mgr.tabs_mut()[1].is_sleeping = true;
+        mgr.tabs_mut()[2].is_sleeping = true;
+        let _ = mgr.activate(0);
+        mgr.next_tab();
+        assert!(!mgr.active().is_sleeping);
+        mgr.next_tab();
+        assert!(!mgr.active().is_sleeping);
+        mgr.tabs_mut()[0].is_sleeping = true;
+        mgr.prev_tab();
+        mgr.prev_tab();
+        assert!(!mgr.active().is_sleeping);
     }
 }

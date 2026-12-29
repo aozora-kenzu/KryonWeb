@@ -52,11 +52,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, KillTimer, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    ShowWindow, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HTCLIENT,
-    IDC_ARROW, IDC_HAND, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
-    MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, HTCAPTION,
+    HTCLIENT, IDC_ARROW, IDC_HAND, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
+    MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 use work::{InstallOutcome, UninstallOutcome, WorkStep};
 
@@ -1086,6 +1087,37 @@ unsafe extern "system" fn setup_wnd_proc(
                 VK_ESCAPE => s.on_click(Hit::Secondary),
                 _ => {}
             });
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
+            with_state(|s| {
+                if s.dpi != new_dpi {
+                    s.dpi = new_dpi;
+                    s.assets.rebuild_fonts(new_dpi);
+                    if !s.font_head.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(s.font_head.0));
+                    }
+                    if !s.font_pct.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(s.font_pct.0));
+                    }
+                    s.font_head = create_ui_font(new_dpi, 24, FW_BOLD.0 as i32);
+                    s.font_pct = create_ui_font(new_dpi, 18, FW_SEMIBOLD.0 as i32);
+                }
+            });
+            if lparam.0 != 0 {
+                let rc = *(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
         WM_CLOSE => {

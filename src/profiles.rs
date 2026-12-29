@@ -159,6 +159,16 @@ impl ProfileStore {
         Ok(profile)
     }
 
+    pub fn profile_dir(base_data_dir: &Path, id: &str) -> std::path::PathBuf {
+        if id == DEFAULT_PROFILE_ID {
+            base_data_dir.to_path_buf()
+        } else if let Some(clean) = sanitize_profile_id(id) {
+            base_data_dir.join("profiles").join(clean)
+        } else {
+            base_data_dir.to_path_buf()
+        }
+    }
+
     pub fn delete_profile(&mut self, id: &str, base_data_dir: &Path) -> Result<(), String> {
         if id == DEFAULT_PROFILE_ID {
             return Err("The Default profile cannot be deleted.".to_string());

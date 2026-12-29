@@ -80,7 +80,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
     WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
@@ -476,7 +476,15 @@ impl App {
             config.easyprivacy_enabled,
         );
         let ext_paths: Vec<String> = extensions.items.iter().filter(|e| e.enabled).map(|e| e.path.clone()).collect();
-        let mut engine = WebViewManager::new(hwnd, storage.clone(), EngineConfig::from_app(&config, ext_paths));
+        let disabled_ext_ids: Vec<String> = extensions
+            .items
+            .iter()
+            .filter(|e| !e.enabled && !e.runtime_id.is_empty())
+            .map(|e| e.runtime_id.clone())
+            .collect();
+        let mut engine_cfg = EngineConfig::from_app(&config, ext_paths);
+        engine_cfg.disabled_extension_ids = disabled_ext_ids;
+        let mut engine = WebViewManager::new(hwnd, storage.clone(), engine_cfg);
         engine.set_next_download_id(max_browser_dl_id.saturating_add(1).max(1));
         let shortcuts = ShortcutMap::from_overrides(&config.custom_shortcuts);
         engine.set_shortcuts(shortcuts.clone());
@@ -1231,6 +1239,7 @@ impl App {
     fn open_internal_tab(&mut self, url: &str) {
         if is_settings_url(url) {
             self.settings_section = SettingsSection::from_url(url);
+            self.profiles = crate::profiles::ProfileStore::load(&self.storage.base_root);
             self.refresh_default_browser_status();
         }
         // Reuse existing Settings / Extensions tab if already open
@@ -1268,6 +1277,7 @@ impl App {
         let resolved = resolve_address_input(raw_input, &self.config.search_engine);
         if is_settings_url(&resolved) {
             self.settings_section = SettingsSection::from_url(&resolved);
+            self.profiles = crate::profiles::ProfileStore::load(&self.storage.base_root);
             self.refresh_default_browser_status();
             self.page_scroll = 0;
         }
@@ -1319,6 +1329,11 @@ impl App {
         }
         if let Ok(exe) = std::env::current_exe() {
             let mut cmd = std::process::Command::new(exe);
+            if self.storage.profile_id != crate::profiles::DEFAULT_PROFILE_ID {
+                if let Some(clean) = crate::profiles::sanitize_profile_id(&self.storage.profile_id) {
+                    cmd.arg(format!("--profile={clean}"));
+                }
+            }
             if !url.is_empty() && !is_newtab_url(url) {
                 cmd.arg(url);
             }
@@ -1362,13 +1377,17 @@ impl App {
         self.invalidate();
     }
 
+    fn cleanup_tab_caches(&mut self, tab_id: u64) {
+        self.tab_favicons.remove(&tab_id);
+        self.tab_favicon_pngs.remove(&tab_id);
+        self.tab_previews.remove(&tab_id);
+        self.tab_media.remove(&tab_id);
+        self.engine.close_tab(tab_id);
+    }
+
     fn close_tab_at(&mut self, index: usize) {
         if let Some(removed_id) = self.tabs.close_tab(index) {
-            self.tab_favicons.remove(&removed_id);
-            self.tab_favicon_pngs.remove(&removed_id);
-            self.tab_previews.remove(&removed_id);
-            self.tab_media.remove(&removed_id);
-            self.engine.close_tab(removed_id);
+            self.cleanup_tab_caches(removed_id);
             self.zoom_pct = self.tabs.active().zoom_pct;
             self.update_layout();
             self.sync_active_webview_visibility();
@@ -2265,10 +2284,7 @@ impl App {
             }
             PopupAction::GroupClose(gid) => {
                 for rid in self.tabs.close_group_tabs(gid) {
-                    self.tab_favicons.remove(&rid);
-                    self.tab_favicon_pngs.remove(&rid);
-                    self.tab_previews.remove(&rid);
-                    self.engine.close_tab(rid);
+                    self.cleanup_tab_caches(rid);
                 }
                 self.zoom_pct = self.tabs.active().zoom_pct;
                 self.update_layout();
@@ -2279,10 +2295,13 @@ impl App {
             PopupAction::TabClose(index) => self.close_tab_at(index),
             PopupAction::TabCloseOthers(index) => {
                 for rid in self.tabs.close_other_tabs(index) {
-                    self.engine.close_tab(rid);
+                    self.cleanup_tab_caches(rid);
                 }
+                self.zoom_pct = self.tabs.active().zoom_pct;
                 self.update_layout();
                 self.sync_active_webview_visibility();
+                self.sync_omnibox_text_force();
+                self.update_window_title();
             }
             PopupAction::TabReopenClosed => self.handle_shortcut(b'T' as u32, true, true, false),
             PopupAction::ProfileSignIn => self.handle_page_action(PageAction::GoogleSignIn),
@@ -2472,6 +2491,8 @@ impl App {
                 self.settings_section = sec;
                 if sec == SettingsSection::General {
                     self.refresh_default_browser_status();
+                } else if sec == SettingsSection::AccountData {
+                    self.profiles = crate::profiles::ProfileStore::load(&self.storage.base_root);
                 }
                 self.page_scroll = 0;
                 self.page_hover_idx = None;
@@ -3141,6 +3162,11 @@ impl App {
             self.show_toast("Cannot delete the Default or active profile.", ToastKind::Warning);
             return;
         }
+        let prof_dir = crate::profiles::ProfileStore::profile_dir(&self.storage.base_root, id);
+        if crate::instance::is_instance_running(&prof_dir) {
+            self.show_toast("Close the profile window before deleting this profile.", ToastKind::Warning);
+            return;
+        }
         let name = self.profiles.display_name(id);
         if !confirm_dialog(
             self.hwnd,
@@ -3252,9 +3278,7 @@ impl App {
                 ShortcutAction::NewTab => self.open_new_tab(INTERNAL_NEWTAB, false),
                 ShortcutAction::NewPrivate | ShortcutAction::NewEmber => self.open_new_tab(INTERNAL_NEWTAB, true),
                 ShortcutAction::NewWindow => {
-                    if let Ok(exe) = std::env::current_exe() {
-                        let _ = std::process::Command::new(exe).spawn();
-                    }
+                    let _ = crate::profiles::ProfileStore::spawn_profile_window(&self.storage.profile_id);
                 }
                 ShortcutAction::CloseTab => self.close_tab_at(self.tabs.active_index()),
                 ShortcutAction::FocusAddress => self.focus_omnibox(),
@@ -3661,6 +3685,16 @@ impl App {
                 }
                 WebViewEvent::SourceChanged { tab_id, url } => {
                     let act = tab_id == self.tabs.active().id;
+                    let base_changed = self
+                        .tabs
+                        .tabs()
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|t| t.url.split('#').next() != url.split('#').next())
+                        .unwrap_or(false);
+                    if base_changed {
+                        self.tab_media.remove(&tab_id);
+                    }
                     if let Some(t) = self.tabs.by_id_mut(tab_id) { t.url = url; }
                     if act { need_omni = true; } need_paint = true;
                 }
@@ -4477,7 +4511,7 @@ impl App {
                             };
                             inferred_group = if left_g.is_some() && left_g == right_g {
                                 Some(left_g)
-                            } else if right_g.is_some() {
+                            } else if src_tab.group_id == right_g && right_g.is_some() {
                                 Some(right_g)
                             } else {
                                 Some(None)
@@ -4646,6 +4680,10 @@ impl App {
                                 let (hits, max_s) = paint_extensions_page(buf.hdc(), &canvas, &self.assets, self.layout.content, eff_dpi, &self.theme, self.lang, &self.extensions, &self.ext_icons, self.page_scroll, self.page_hover_idx);
                                 *self.page_hits.borrow_mut() = hits;
                                 self.page_max_scroll = max_s;
+                                if self.page_scroll > self.page_max_scroll {
+                                    self.page_scroll = self.page_max_scroll.max(0);
+                                    self.invalidate();
+                                }
                             } else if is_settings_url(&active_url) {
                                 let loaded = self.engine.loaded_tab_count();
                                 let unloaded = self.tabs.tabs().iter().filter(|t| !is_internal_url(&t.url)).count().saturating_sub(loaded);
@@ -4680,6 +4718,10 @@ impl App {
                                 );
                                 *self.page_hits.borrow_mut() = hits;
                                 self.page_max_scroll = max_s;
+                                if self.page_scroll > self.page_max_scroll {
+                                    self.page_scroll = self.page_max_scroll.max(0);
+                                    self.invalidate();
+                                }
                             } else {
                                 self.page_hits.borrow_mut().clear();
                                 self.page_max_scroll = 0;
@@ -4764,6 +4806,7 @@ impl App {
             }
             HitTarget::ExtensionsBtn => { let r = self.layout.extensions_btn; self.open_popup_at(&r, true, false, PopupKind::Extensions); }
             HitTarget::ProfileBtn => {
+                self.profiles = crate::profiles::ProfileStore::load(&self.storage.base_root);
                 let r = self.layout.profile_btn;
                 let (name, email, signed_in) = match &self.account {
                     Some(a) => (a.display_name().to_string(), a.email.clone(), true),
@@ -5402,7 +5445,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let mut need_paint = is_newtab_url(&app.tabs.active().url) || app.config.effective_tab_layout() == "vertical";
                 if app.config.ember_timeout_mins > 0 {
                     let expired = app.tabs.expire_idle_private_tabs(now, app.config.ember_timeout_mins as u64 * 60);
-                    if !expired.is_empty() { for rid in expired { app.engine.close_tab(rid); } app.update_layout(); need_paint = true; }
+                    if !expired.is_empty() { for rid in expired { app.cleanup_tab_caches(rid); } app.update_layout(); need_paint = true; }
                 }
                 let sleep_secs = app.config.sleep_after_secs as u64;
                 let unload_secs = app.config.unload_after_mins as u64 * 60;
@@ -5527,6 +5570,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_KILLFOCUS => {
             app.capturing_shortcut = None;
             app.invalidate();
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if app.config.color_mode == "automatic" {
+                let matches_color_set = if lparam.0 == 0 {
+                    true
+                } else {
+                    let p = lparam.0 as *const u16;
+                    let mut len = 0usize;
+                    while len < 64 && *p.add(len) != 0 {
+                        len += 1;
+                    }
+                    String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+                        .eq_ignore_ascii_case("ImmersiveColorSet")
+                };
+                if matches_color_set {
+                    app.refresh_theme();
+                }
+            }
             LRESULT(0)
         }
         WM_CLOSE => { app.hide_overlays(); app.hide_toast_window(); app.close_extension_popup(); app.save_state_on_close(); let _ = DestroyWindow(hwnd); LRESULT(0) }

@@ -274,7 +274,9 @@ impl LayoutRects {
         let tabstrip_h = if fullscreen || vertical_tabs { 0 } else if horizontal_tabs { if compact { s(30) } else { s(36) } } else if compact { s(28) } else { s(34) };
         let bar_allowed = config.show_bookmarks_bar
             && (!config.bookmarks_bar_newtab_only || is_newtab_url(&tabs_mgr.active().url));
-        let has_bm_bar = !fullscreen && bar_allowed && !bookmarks.items.is_empty();
+        let has_bm_bar = !fullscreen
+            && bar_allowed
+            && (!bookmarks.items.is_empty() || !config.empty_bookmark_folders.is_empty());
         let bm_h = if has_bm_bar { s(28) } else { 0 };
         let bookmarks_icons_only = config.bookmarks_bar_icons_only;
         let chrome_top = header_h + tabstrip_h + bm_h;
@@ -1871,7 +1873,8 @@ pub fn paint_toast(
     _theme: &Theme,
 ) {
     let s = |v: i32| scale(v, dpi);
-    let tw = ((message.len() as i32) * s(7) + s(44)).clamp(s(220), (win_w - s(48)).max(s(220)));
+    let tw = (crate::brand_ui::measure_text_width(hdc, assets.font_ui_sm, message) + s(44))
+        .clamp(s(220), (win_w - s(48)).max(s(220)));
     let th = s(38);
     let x = (win_w - tw) / 2;
     let y = (win_h - th - s(24)).max(s(64));

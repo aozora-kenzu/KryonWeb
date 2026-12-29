@@ -276,7 +276,10 @@ impl WelcomeTour {
         if changed {
             if new_hov.is_some() {
                 self.last_hover_idx = new_hov;
+                self.hover_blend = if self.reduced_motion { 1.0 } else { 0.0 };
+            } else if self.reduced_motion {
                 self.hover_blend = 0.0;
+                self.last_hover_idx = None;
             }
             self.hover_idx = new_hov;
         }
@@ -287,6 +290,10 @@ impl WelcomeTour {
     pub fn on_mouse_leave(&mut self) -> bool {
         let had = self.hover_idx.is_some() || self.hover_blend > 0.01;
         self.hover_idx = None;
+        if self.reduced_motion {
+            self.hover_blend = 0.0;
+            self.last_hover_idx = None;
+        }
         if had {
             self.last_activity = Instant::now();
         }
@@ -1086,30 +1093,54 @@ impl WelcomeTour {
         y += 2 * (cell_h + s(24)) + s(6);
 
         // Sub-kartu Theme (12 swatch lingkaran gradasi dengan ring aktif + centang)
-        let sub_h = s(60);
+        let dot_d_default = s(22);
+        let dot_gap_default = s(10);
+        let total_dots_default = (THEMES.len() as i32) * dot_d_default + ((THEMES.len() as i32) - 1) * dot_gap_default;
+        let stack_dots = inner_w < s(540) || total_dots_default > (right - s(16)) - (left + s(136));
+        let sub_h = if stack_dots { s(86) } else { s(60) };
         canvas.fill_round_rect(left as f32, y as f32, inner_w as f32, sub_h as f32, sf(12), th.card_bg, (235.0 * alpha) as u8);
         canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, inner_w as f32 - 1.0, sub_h as f32 - 1.0, sf(12), 1.0, th.border, (210.0 * alpha) as u8);
 
+        let label_right = if stack_dots { right - s(16) } else { left + s(130) };
         draw_text_ellipsis(
             hdc,
             assets.font_ui_bold,
             tr(ctx.lang, "theme"),
-            RECT { left: left + s(16), top: y + s(10), right: left + s(190), bottom: y + s(32) },
+            RECT { left: left + s(16), top: y + s(10), right: label_right, bottom: y + s(32) },
             title_col,
         );
         draw_text_ellipsis(
             hdc,
             assets.font_badge,
             ctx.theme.name,
-            RECT { left: left + s(16), top: y + s(32), right: left + s(190), bottom: y + s(50) },
+            RECT { left: left + s(16), top: y + s(32), right: label_right, bottom: y + s(50) },
             muted_col,
         );
 
-        let dot_d = s(22);
-        let dot_gap = s(10);
-        let total_dots_w = (THEMES.len() as i32) * dot_d + ((THEMES.len() as i32) - 1) * dot_gap;
-        let mut sx = right - s(16) - total_dots_w;
-        let sy = y + (sub_h - dot_d) / 2;
+        let avail_dots_w = if stack_dots {
+            (inner_w - s(32)).max(s(220))
+        } else {
+            ((right - s(16)) - (left + s(136))).max(s(220))
+        };
+        let mut dot_d = dot_d_default;
+        let mut dot_gap = dot_gap_default;
+        let mut total_dots_w = total_dots_default;
+        if total_dots_w > avail_dots_w {
+            let scale_f = avail_dots_w as f32 / total_dots_default.max(1) as f32;
+            dot_d = ((dot_d_default as f32 * scale_f).floor() as i32).max(s(16));
+            dot_gap = ((dot_gap_default as f32 * scale_f).floor() as i32).max(s(5));
+            total_dots_w = (THEMES.len() as i32) * dot_d + ((THEMES.len() as i32) - 1) * dot_gap;
+        }
+        let mut sx = if stack_dots {
+            left + (inner_w - total_dots_w) / 2
+        } else {
+            right - s(16) - total_dots_w
+        };
+        let sy = if stack_dots {
+            y + s(54)
+        } else {
+            y + (sub_h - dot_d) / 2
+        };
         for t_def in THEMES {
             let active = t_def.id.eq_ignore_ascii_case(ctx.theme.id);
             let hit_i = self.hits.len();

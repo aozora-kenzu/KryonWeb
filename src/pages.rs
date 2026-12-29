@@ -230,7 +230,16 @@ pub fn paint_extensions_page(
     };
 
     // Gradient hero banner (Image 7)
-    let banner_h = s(96);
+    let crx_lbl = tr(lang, "load_crx");
+    let fld_lbl = tr(lang, "load_folder");
+    let cws_lbl = "Chrome Web Store";
+    let b_gap = s(8);
+    let mut b1_w = (crate::brand_ui::measure_text_width(hdc, assets.font_ui_sm, crx_lbl) + s(24)).max(s(88));
+    let mut b2_w = (crate::brand_ui::measure_text_width(hdc, assets.font_ui_sm, fld_lbl) + s(24)).max(s(96));
+    let mut b3_w = (crate::brand_ui::measure_text_width(hdc, assets.font_ui_sm, cws_lbl) + s(24)).max(s(128));
+    let total_btn_w = b1_w + b2_w + b3_w + b_gap * 2;
+    let stack_banner = left + s(180) + total_btn_w > right - s(18);
+    let banner_h = if stack_banner { s(134) } else { s(96) };
     canvas.fill_linear_gradient_round_rect(
         left as f32,
         y as f32,
@@ -246,26 +255,44 @@ pub fn paint_extensions_page(
     // Subtle secondary glow on banner right
     canvas.fill_radial_glow(left as f32 + cw as f32 * 0.55, y as f32 + banner_h as f32 * 0.5, cw as f32 * 0.35, banner_h as f32, theme.accent_secondary, 85);
 
-    draw_text_ellipsis(hdc, assets.font_title, tr(lang, "extensions"), RECT { left: left + s(26), top: y + s(16), right: right - s(386), bottom: y + s(60) }, Rgb::new(0xFF, 0xFF, 0xFF));
-    draw_text_ellipsis(hdc, assets.font_ui_sm, &format!("{} {}", extensions.items.len(), tr(lang, "installed_word")), RECT { left: left + s(28), top: y + s(60), right: right - s(386), bottom: y + s(82) }, Rgb::new(0xF8, 0xFA, 0xFC));
+    let (btn1, btn2, btn3, title_r) = if stack_banner {
+        let avail_w = (cw - s(48) - b_gap * 2).max(s(120));
+        let sum_w = b1_w + b2_w + b3_w;
+        if sum_w > avail_w {
+            let ratio = avail_w as f32 / sum_w.max(1) as f32;
+            b1_w = ((b1_w as f32 * ratio).floor() as i32).max(s(48));
+            b2_w = ((b2_w as f32 * ratio).floor() as i32).max(s(48));
+            b3_w = (avail_w - b1_w - b2_w).max(s(48));
+        }
+        let by = y + s(86);
+        let r1 = RECT { left: left + s(24), top: by, right: left + s(24) + b1_w, bottom: by + s(34) };
+        let r2 = RECT { left: r1.right + b_gap, top: by, right: r1.right + b_gap + b2_w, bottom: by + s(34) };
+        let r3 = RECT { left: r2.right + b_gap, top: by, right: r2.right + b_gap + b3_w, bottom: by + s(34) };
+        (r1, r2, r3, right - s(24))
+    } else {
+        let r3 = RECT { left: right - s(18) - b3_w, top: y + s(30), right: right - s(18), bottom: y + s(66) };
+        let r2 = RECT { left: r3.left - b_gap - b2_w, top: y + s(30), right: r3.left - b_gap, bottom: y + s(66) };
+        let r1 = RECT { left: r2.left - b_gap - b1_w, top: y + s(30), right: r2.left - b_gap, bottom: y + s(66) };
+        (r1, r2, r3, r1.left - s(14))
+    };
+
+    draw_text_ellipsis(hdc, assets.font_title, tr(lang, "extensions"), RECT { left: left + s(26), top: y + s(16), right: title_r.max(left + s(60)), bottom: y + s(60) }, Rgb::new(0xFF, 0xFF, 0xFF));
+    draw_text_ellipsis(hdc, assets.font_ui_sm, &format!("{} {}", extensions.items.len(), tr(lang, "installed_word")), RECT { left: left + s(28), top: y + s(58), right: title_r.max(left + s(60)), bottom: y + s(80) }, Rgb::new(0xF8, 0xFA, 0xFC));
 
     // Banner buttons: [Load .crx] [Load folder] [Chrome Web Store]
-    let btn1 = RECT { left: right - s(374), top: y + s(30), right: right - s(278), bottom: y + s(66) };
     let b1_hov = hover_idx == Some(hits.len());
     canvas.fill_round_rect(btn1.left as f32, btn1.top as f32, rect_w(&btn1), rect_h(&btn1), sf(8), if b1_hov { Rgb::new(0x2F, 0x35, 0x4A) } else { Rgb::new(0x1C, 0x20, 0x30) }, 240);
-    draw_text_centered(hdc, assets.font_ui_sm, tr(lang, "load_crx"), btn1, Rgb::new(0xFF, 0xFF, 0xFF));
+    draw_text_centered(hdc, assets.font_ui_sm, crx_lbl, btn1, Rgb::new(0xFF, 0xFF, 0xFF));
     push_hit(&mut hits, btn1, PageAction::LoadExtensionCrx);
 
-    let btn2 = RECT { left: right - s(270), top: y + s(30), right: right - s(166), bottom: y + s(66) };
     let b2_hov = hover_idx == Some(hits.len());
     canvas.fill_round_rect(btn2.left as f32, btn2.top as f32, rect_w(&btn2), rect_h(&btn2), sf(8), if b2_hov { Rgb::new(0x2F, 0x35, 0x4A) } else { Rgb::new(0x1C, 0x20, 0x30) }, 240);
-    draw_text_centered(hdc, assets.font_ui_sm, tr(lang, "load_folder"), btn2, Rgb::new(0xFF, 0xFF, 0xFF));
+    draw_text_centered(hdc, assets.font_ui_sm, fld_lbl, btn2, Rgb::new(0xFF, 0xFF, 0xFF));
     push_hit(&mut hits, btn2, PageAction::LoadExtensionFolder);
 
-    let btn3 = RECT { left: right - s(158), top: y + s(30), right: right - s(18), bottom: y + s(66) };
     let b3_hov = hover_idx == Some(hits.len());
     canvas.fill_round_rect(btn3.left as f32, btn3.top as f32, rect_w(&btn3), rect_h(&btn3), sf(8), if b3_hov { Rgb::new(0x2F, 0x35, 0x4A) } else { Rgb::new(0x1C, 0x20, 0x30) }, 240);
-    draw_text_centered(hdc, assets.font_ui_sm, "Chrome Web Store", btn3, Rgb::new(0xFF, 0xFF, 0xFF));
+    draw_text_centered(hdc, assets.font_ui_sm, cws_lbl, btn3, Rgb::new(0xFF, 0xFF, 0xFF));
     push_hit(&mut hits, btn3, PageAction::OpenChromeWebStore);
 
     y += banner_h + s(20);
@@ -776,14 +803,19 @@ pub fn paint_settings_page(
                 draw_text_ellipsis(hdc, assets.font_badge, wp_label, RECT { left: bx, top: by + wp_h + s(4), right: bx + wp_w, bottom: by + wp_h + s(22) }, if active { theme.text_primary } else { theme.text_muted });
                 push_hit(&mut hits, rc, PageAction::SetWallpaper(wp_id.to_string()));
             }
-            // Show all / Choose image buttons next to first row
+            // Show all / Choose image buttons next to first row (or below on narrow windows)
+            let wp_rows = ((wp_count as i32) + 2) / 3;
             let b_x = left + 3 * (wp_w + wp_gap);
-            if b_x + s(112) <= right + s(40) {
+            if b_x + s(112) <= right + s(16) {
                 draw_btn(canvas, hdc, &mut hits, RECT { left: b_x, top: y + s(14), right: b_x + s(112), bottom: y + s(46) }, if show_all_wallpapers { tr(lang, "show_less") } else { tr(lang, "show_all") }, PageAction::ToggleShowAllWallpapers);
                 draw_btn(canvas, hdc, &mut hits, RECT { left: b_x, top: y + s(54), right: b_x + s(112), bottom: y + s(86) }, tr(lang, "choose_image"), PageAction::ChooseWallpaperImage);
+                y += wp_rows * (wp_h + s(28)) + s(6);
+            } else {
+                let y_btns = y + wp_rows * (wp_h + s(28));
+                draw_btn(canvas, hdc, &mut hits, RECT { left, top: y_btns, right: left + s(118), bottom: y_btns + s(32) }, if show_all_wallpapers { tr(lang, "show_less") } else { tr(lang, "show_all") }, PageAction::ToggleShowAllWallpapers);
+                draw_btn(canvas, hdc, &mut hits, RECT { left: left + s(128), top: y_btns, right: left + s(252), bottom: y_btns + s(32) }, tr(lang, "choose_image"), PageAction::ChooseWallpaperImage);
+                y = y_btns + s(42);
             }
-            let wp_rows = ((wp_count as i32) + 2) / 3;
-            y += wp_rows * (wp_h + s(28)) + s(6);
 
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "living_wallpaper"), tr(lang, "living_wallpaper_desc"), config.living_wallpaper, PageAction::ToggleLivingWallpaper);
             y += s(64);
@@ -1413,15 +1445,37 @@ pub fn paint_settings_page(
 
             // Bottom Action Buttons (AGENTS.md Section 4)
             let b_gap = s(10);
-            let b1 = RECT { left, top: y, right: left + s(182), bottom: y + s(36) };
-            let b2 = RECT { left: b1.right + b_gap, top: y, right: b1.right + b_gap + s(138), bottom: y + s(36) };
-            let b3 = RECT { left: b2.right + b_gap, top: y, right: b2.right + b_gap + s(112), bottom: y + s(36) };
+            let donate_lbl = tr(lang, "donate_sociabuzz");
+            let gh_lbl = tr(lang, "github_profile");
+            let tg_lbl = "Telegram";
+            let b1_w = (crate::brand_ui::measure_text_width(hdc, assets.font_ui_sm, donate_lbl) + s(28)).max(s(120)).min(max_w);
+            let b2_w = (crate::brand_ui::measure_text_width(hdc, assets.font_ui_sm, gh_lbl) + s(28)).max(s(100)).min(max_w);
+            let b3_w = (crate::brand_ui::measure_text_width(hdc, assets.font_ui_sm, tg_lbl) + s(28)).max(s(100)).min(max_w);
+            let mut bx = left;
+            let mut by = y;
+            let bh = s(36);
+
+            let b1 = RECT { left: bx, top: by, right: bx + b1_w, bottom: by + bh };
             canvas.fill_linear_gradient_round_rect(b1.left as f32, b1.top as f32, rect_w(&b1), rect_h(&b1), sf(9), Rgb::new(0xD2, 0x99, 0x22), 255, Rgb::new(0xE3, 0xB3, 0x41), 255, false);
-            draw_text_centered(hdc, assets.font_ui_sm, tr(lang, "donate_sociabuzz"), b1, Rgb::new(0x0D, 0x11, 0x17));
+            draw_text_centered(hdc, assets.font_ui_sm, donate_lbl, b1, Rgb::new(0x0D, 0x11, 0x17));
             push_hit(&mut hits, b1, PageAction::OpenExternalUrl(DONATE_URL.to_string()));
-            draw_btn(canvas, hdc, &mut hits, b2, tr(lang, "github_profile"), PageAction::OpenExternalUrl(GITHUB_PROFILE_URL.to_string()));
-            draw_btn(canvas, hdc, &mut hits, b3, "Telegram", PageAction::OpenExternalUrl(TELEGRAM_URL.to_string()));
-            y += s(52);
+            bx = b1.right + b_gap;
+
+            if bx + b2_w > right && bx > left {
+                bx = left;
+                by += bh + b_gap;
+            }
+            let b2 = RECT { left: bx, top: by, right: bx + b2_w, bottom: by + bh };
+            draw_btn(canvas, hdc, &mut hits, b2, gh_lbl, PageAction::OpenExternalUrl(GITHUB_PROFILE_URL.to_string()));
+            bx = b2.right + b_gap;
+
+            if bx + b3_w > right && bx > left {
+                bx = left;
+                by += bh + b_gap;
+            }
+            let b3 = RECT { left: bx, top: by, right: bx + b3_w, bottom: by + bh };
+            draw_btn(canvas, hdc, &mut hits, b3, tg_lbl, PageAction::OpenExternalUrl(TELEGRAM_URL.to_string()));
+            y = by + bh + s(16);
         }
     }
 
