@@ -3,13 +3,13 @@ use std::ffi::c_void;
 use std::path::Path;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, IsIconic, SendMessageW,
-    SetForegroundWindow, ShowWindow, SW_RESTORE, WM_COPYDATA,
+    AllowSetForegroundWindow, FindWindowExW, FindWindowW, GetWindowThreadProcessId, IsIconic,
+    SendMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_COPYDATA,
 };
 
 pub const COPYDATA_KRYON_MAGIC: usize = 0x4B52_594E;
@@ -69,6 +69,25 @@ impl SingleInstance {
 impl Drop for SingleInstance {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+pub fn has_other_instance_window(storage_root: &Path, self_hwnd: HWND) -> bool {
+    let class_name = HSTRING::from(main_window_class_for(storage_root));
+    unsafe {
+        let mut prev: Option<HWND> = None;
+        loop {
+            let Ok(h) = FindWindowExW(None, prev, &class_name, None) else {
+                return false;
+            };
+            if h.is_invalid() {
+                return false;
+            }
+            if h != self_hwnd {
+                return true;
+            }
+            prev = Some(h);
+        }
     }
 }
 

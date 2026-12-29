@@ -793,6 +793,25 @@ impl TabManager {
     }
 }
 
+/// Merges a secondary window's web tabs onto an existing saved session without
+/// overwriting existing tabs or appending internal/duplicate URLs.
+pub fn merge_session_tabs(existing: &[SessionTab], current: &[SessionTab]) -> Vec<SessionTab> {
+    let mut merged: Vec<SessionTab> = existing.to_vec();
+    for tab in current {
+        if merged.len() >= 64 {
+            break;
+        }
+        if crate::config::is_internal_url(&tab.url) {
+            continue;
+        }
+        if merged.iter().any(|t| t.url == tab.url) {
+            continue;
+        }
+        merged.push(tab.clone());
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1032,5 +1051,29 @@ mod tests {
         mgr.prev_tab();
         mgr.prev_tab();
         assert!(!mgr.active().is_sleeping);
+    }
+
+    #[test]
+    fn merge_session_tabs_preserves_existing_and_skips_internal_duplicates() {
+        let mk = |url: &str| SessionTab {
+            url: url.to_string(),
+            title: url.to_string(),
+            is_pinned: false,
+            group_name: None,
+            group_color: 0,
+            group_collapsed: false,
+        };
+        let existing = vec![mk("https://a.test"), mk("https://b.test")];
+        let current = vec![
+            mk(INTERNAL_NEWTAB),
+            mk("https://b.test"),
+            mk("kryon://settings"),
+            mk("https://c.test"),
+        ];
+        let merged = merge_session_tabs(&existing, &current);
+        assert_eq!(
+            merged.iter().map(|t| t.url.as_str()).collect::<Vec<_>>(),
+            vec!["https://a.test", "https://b.test", "https://c.test"]
+        );
     }
 }

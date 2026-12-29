@@ -69,7 +69,7 @@ fn main() {
             let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(&wa.app_id));
         }
         let _gdiplus = gfx::GdiPlusGuard::init();
-        if let Err(err) = app::App::run(Some(wa.url.clone()), None, Some(wa)) {
+        if let Err(err) = app::App::run(Some(wa.url.clone()), None, Some(wa), false) {
             show_fatal_error("KryonWeb Web App Error", &err);
         }
         wallpaper::clear_caches();
@@ -110,7 +110,7 @@ fn main() {
 
     let _gdiplus = gfx::GdiPlusGuard::init();
 
-    if let Err(err) = app::App::run(initial_url, None, None) {
+    if let Err(err) = app::App::run(initial_url, None, None, force_new_window) {
         show_fatal_error("KryonWeb Fatal Error", &err);
     }
 

@@ -76,7 +76,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE,
     LR_LOADFROMFILE, LR_SHARED, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER,
     SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE,
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCCREATE,
@@ -273,6 +273,7 @@ pub struct App {
     ext_popup_pending_path: Option<(String, String)>,
     ext_popup_last_closed: Option<(usize, std::time::Instant)>,
     skip_session_save: bool,
+    is_secondary_window: bool,
     config_corrupt_lock: bool,
     is_default_browser: bool,
     is_browser_registered: bool,
@@ -316,6 +317,7 @@ impl App {
         initial_url: Option<String>,
         single_instance: Option<SingleInstance>,
         webapp: Option<WebAppLaunch>,
+        force_new_window: bool,
     ) -> windows::core::Result<()> {
         let storage = Storage::detect();
         storage.cleanup_stale_private_dirs();
@@ -372,6 +374,8 @@ impl App {
         });
 
         let is_webapp = webapp.is_some();
+        let other_window_running = !is_webapp && crate::instance::is_instance_running(&storage.root);
+        let is_secondary_window = !is_webapp && other_window_running;
         let window_class_hstr = if is_webapp {
             HSTRING::from(WEBAPP_WINDOW_CLASS)
         } else {
@@ -399,6 +403,12 @@ impl App {
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
                 let (cx, cy, cw, ch) = win_state.clamped_to_work_area(mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom);
                 wx = cx; wy = cy; initial_w = cw; initial_h = ch;
+                if force_new_window && initial_url.is_none() && other_window_running {
+                    let max_x = (mi.rcWork.right - initial_w).max(mi.rcWork.left);
+                    let max_y = (mi.rcWork.bottom - initial_h).max(mi.rcWork.top);
+                    wx = (wx + 28).min(max_x);
+                    wy = (wy + 28).min(max_y);
+                }
             }
         }
         let initial_win_title = HSTRING::from(
@@ -435,7 +445,8 @@ impl App {
         let assets = GfxAssets::new(eff_dpi);
         let omnibox_brush = unsafe { CreateSolidBrush(COLORREF(theme.omnibox_bg.colorref())) };
 
-        let saved_session = if !is_webapp && config.restore_session {
+        let should_restore_session = !is_webapp && config.restore_session && !is_secondary_window;
+        let saved_session = if should_restore_session {
             load_session(&storage.session_path())
         } else {
             Vec::new()
@@ -443,7 +454,7 @@ impl App {
         let mut tabs = TabManager::init_tabs(
             initial_url.clone(),
             &saved_session,
-            config.restore_session,
+            should_restore_session,
             is_webapp,
         );
         let active_url = tabs.active().url.clone();
@@ -666,6 +677,7 @@ impl App {
             ext_popup_pending_path: None,
             ext_popup_last_closed: None,
             skip_session_save: is_webapp,
+            is_secondary_window,
             config_corrupt_lock,
             is_default_browser,
             is_browser_registered,
@@ -687,7 +699,7 @@ impl App {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *app as *mut App) as isize);
             let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = ShowWindow(hwnd, if win_state.maximized || app.config.window_maximized { SW_MAXIMIZE } else { SW_SHOW });
+            let _ = ShowWindow(hwnd, if win_state.maximized { SW_MAXIMIZE } else { SW_SHOW });
         }
 
         if app.account_avatar_img.is_none() {
@@ -4440,32 +4452,47 @@ impl App {
     }
 
     fn save_state_on_close(&mut self) {
-        let mut ws = WindowState::load(&self.storage.window_state_path());
-        unsafe {
-            let zoomed = IsZoomed(self.hwnd).as_bool();
-            self.config.window_maximized = zoomed;
-            ws.maximized = zoomed;
-            if !zoomed && !self.fullscreen {
+        let has_other = self.webapp.is_none()
+            && crate::instance::has_other_instance_window(&self.storage.root, self.hwnd);
+        if self.webapp.is_none() && (!self.is_secondary_window || !has_other) {
+            let mut ws = WindowState::load(&self.storage.window_state_path());
+            unsafe {
+                let zoomed = IsZoomed(self.hwnd).as_bool();
                 let mut wr = RECT::default();
-                if GetWindowRect(self.hwnd, &mut wr).is_ok() {
-                    let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+                let current_rect = GetWindowRect(self.hwnd, &mut wr).ok().map(|_| wr);
+                let (maximized, normal_rect) = resolve_close_window_geometry(
+                    self.fullscreen,
+                    zoomed,
+                    self.saved_placement.map(|p| p.showCmd),
+                    self.saved_placement.map(|p| p.rcNormalPosition),
+                    current_rect,
+                );
+                ws.maximized = maximized;
+                if let Some(r) = normal_rect {
+                    let (w, h) = (r.right - r.left, r.bottom - r.top);
                     if w >= 600 && h >= 400 {
-                        self.config.window_width = w;
-                        self.config.window_height = h;
-                        ws.x = wr.left;
-                        ws.y = wr.top;
+                        ws.x = r.left;
+                        ws.y = r.top;
                         ws.width = w;
                         ws.height = h;
                     }
                 }
             }
+            let _ = ws.save(&self.storage.window_state_path());
         }
-        if !self.config_corrupt_lock {
-            let _ = self.config.save(&self.storage);
-        }
-        let _ = ws.save(&self.storage.window_state_path());
+        // Do NOT rewrite config.json on close: settings already persist immediately on change,
+        // and writing stale in-memory config would clobber changes made in other windows.
         if self.config.restore_session && !self.skip_session_save {
-            let _ = save_session(&self.storage.session_path(), &self.tabs.export_session());
+            let exported = self.tabs.export_session();
+            if !self.is_secondary_window {
+                let _ = save_session(&self.storage.session_path(), &exported);
+            } else if !has_other {
+                let existing = load_session(&self.storage.session_path());
+                let merged = crate::tab::merge_session_tabs(&existing, &exported);
+                if !merged.is_empty() && merged != existing {
+                    let _ = save_session(&self.storage.session_path(), &merged);
+                }
+            }
         }
     }
 
@@ -5753,6 +5780,22 @@ fn fetch_search_suggestions(query: &str, search_engine: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn resolve_close_window_geometry(
+    fullscreen: bool,
+    is_zoomed: bool,
+    saved_show_cmd: Option<u32>,
+    saved_normal_rect: Option<RECT>,
+    current_rect: Option<RECT>,
+) -> (bool, Option<RECT>) {
+    if fullscreen {
+        (saved_show_cmd == Some(SW_SHOWMAXIMIZED.0 as u32), saved_normal_rect)
+    } else if is_zoomed {
+        (true, None)
+    } else {
+        (false, current_rect)
+    }
+}
+
 #[cfg(test)]
 mod omni_tests {
     use super::*;
@@ -5783,5 +5826,31 @@ mod omni_tests {
             vec!["memonotepad", "memonopoli artinya", "memo notepad"]
         );
         assert!(parse_opensearch_suggestions("invalid").is_empty());
+    }
+
+    #[test]
+    fn resolve_close_window_geometry_handles_fullscreen_without_forcing_maximized() {
+        let normal = RECT { left: 100, top: 80, right: 1380, bottom: 900 };
+        let cur = RECT { left: 20, top: 20, right: 1200, bottom: 800 };
+        // Fullscreen entered from normal window must NOT persist as maximized
+        assert_eq!(
+            resolve_close_window_geometry(true, true, Some(SW_SHOW.0 as u32), Some(normal), Some(cur)),
+            (false, Some(normal))
+        );
+        // Fullscreen entered from maximized window preserves maximized
+        assert_eq!(
+            resolve_close_window_geometry(true, true, Some(SW_SHOWMAXIMIZED.0 as u32), Some(normal), Some(cur)),
+            (true, Some(normal))
+        );
+        // Normal close keeps current rect
+        assert_eq!(
+            resolve_close_window_geometry(false, false, None, None, Some(cur)),
+            (false, Some(cur))
+        );
+        // Maximized close preserves maximized flag without overwriting normal rect
+        assert_eq!(
+            resolve_close_window_geometry(false, true, None, None, Some(cur)),
+            (true, None)
+        );
     }
 }
