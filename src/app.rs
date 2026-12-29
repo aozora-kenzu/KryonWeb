@@ -2633,6 +2633,16 @@ impl App {
             PageAction::UpdateFilterLists => {
                 self.start_filter_lists_update(true, true);
             }
+            PageAction::ToggleHttpsFirst => {
+                self.config.https_first = !self.config.https_first;
+                self.engine.set_https_first(self.config.https_first);
+                let _ = self.config.save(&self.storage);
+            }
+            PageAction::ToggleAntiAdblock => {
+                self.config.anti_adblock_dismiss = !self.config.anti_adblock_dismiss;
+                self.engine.set_anti_adblock_enabled(self.config.anti_adblock_dismiss);
+                let _ = self.config.save(&self.storage);
+            }
             PageAction::ToggleStopAutoplay => { self.config.stop_autoplay = !self.config.stop_autoplay; let _ = self.config.save(&self.storage); }
             PageAction::ToggleNotifications => { self.config.windows_notifications = !self.config.windows_notifications; let _ = self.config.save(&self.storage); }
             PageAction::ClearHistory => { self.history.clear(); let _ = self.history.save(&self.storage.history_path()); }
@@ -2794,6 +2804,103 @@ impl App {
                         Ok(()) => self.show_toast(&format!("Exported {count} bookmark(s) to {fname}."), ToastKind::Success),
                         Err(e) => self.show_toast(&format!("Export failed: {e}"), ToastKind::Error),
                     }
+                }
+            }
+            PageAction::ExportFullBackup => {
+                if let Some(path) = pick_save_file(
+                    self.hwnd,
+                    "Export Full Backup",
+                    "KryonWeb Backup (*.kryonbackup)|*.kryonbackup|All Files (*.*)|*.*",
+                    "kryonweb-backup.kryonbackup",
+                ) {
+                    match crate::backup::export_full_backup(
+                        &path,
+                        &self.storage,
+                        &self.config,
+                        &self.bookmarks,
+                        &self.history,
+                        &self.notes,
+                    ) {
+                        Ok(sum) => self.show_toast(
+                            &format!(
+                                "Backup saved ({} bookmarks, {} history, {} notes, {}).",
+                                sum.bookmarks,
+                                sum.history,
+                                sum.notes,
+                                crate::downloads::format_bytes(sum.bytes as i64)
+                            ),
+                            ToastKind::Success,
+                        ),
+                        Err(e) => self.show_toast(&format!("Backup failed: {e}"), ToastKind::Error),
+                    }
+                }
+            }
+            PageAction::ImportFullBackup => {
+                if let Some(path) = pick_file(
+                    self.hwnd,
+                    "Restore Full Backup",
+                    "KryonWeb Backup (*.kryonbackup)|*.kryonbackup|All Files (*.*)|*.*",
+                ) {
+                    let payload = match crate::backup::import_full_backup(&path) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.show_toast(&format!("Invalid backup: {e}"), ToastKind::Error);
+                            return;
+                        }
+                    };
+                    if !confirm_dialog(
+                        self.hwnd,
+                        "Restore Full Backup",
+                        "Restore settings, bookmarks, history, notes, and custom filters from this backup? Current local data will be replaced.",
+                        "Restore",
+                        "Cancel",
+                        true,
+                        self.theme,
+                        self.effective_dpi(),
+                    ) {
+                        return;
+                    }
+                    let pre_restore = self.storage.root.join("pre-restore.kryonbackup");
+                    let _ = crate::backup::export_full_backup(
+                        &pre_restore,
+                        &self.storage,
+                        &self.config,
+                        &self.bookmarks,
+                        &self.history,
+                        &self.notes,
+                    );
+                    if let Err(e) = crate::backup::apply_backup_files(&self.storage, &payload) {
+                        self.show_toast(&format!("Restore failed: {e}"), ToastKind::Error);
+                        return;
+                    }
+                    self.config = payload.config;
+                    self.bookmarks.items = payload.bookmarks;
+                    self.history.items = payload.history;
+                    self.notes.items = payload.notes;
+                    self.lang = Lang::from_code(&self.config.language);
+                    self.shortcuts = ShortcutMap::from_overrides(&self.config.custom_shortcuts);
+                    self.capturing_shortcut = None;
+                    self.engine.set_shortcuts(self.shortcuts.clone());
+                    self.engine.set_adblock_enabled(self.config.adblock_enabled);
+                    self.engine.set_https_first(self.config.https_first);
+                    self.engine.set_anti_adblock_enabled(self.config.anti_adblock_dismiss);
+                    self.engine.set_darken_websites(self.config.darken_websites);
+                    self.engine.set_motion_prefs(self.config.force_smooth_animations, self.config.reduced_motion);
+                    self.engine.reload_shield_rules_and_extension();
+                    self.refresh_theme();
+                    self.apply_cue_banner();
+                    self.update_layout();
+                    self.update_window_title();
+                    self.spawn_bookmark_favicon_fetch();
+                    self.show_toast(
+                        &format!(
+                            "Backup restored ({} bookmarks, {} history, {} notes).",
+                            self.bookmarks.items.len(),
+                            self.history.items.len(),
+                            self.notes.items.len()
+                        ),
+                        ToastKind::Success,
+                    );
                 }
             }
             PageAction::ToggleAutoCheckUpdates => { self.config.auto_check_updates = !self.config.auto_check_updates; let _ = self.config.save(&self.storage); }
@@ -3165,6 +3272,13 @@ impl App {
                         Ok(Some(info)) => {
                             self.update_status = format!("Update available: v{}", info.version);
                             self.show_toast(&format!("KryonWeb v{} is available!", info.version), ToastKind::Info);
+                            if self.config.windows_notifications {
+                                crate::notify::show_windows_notification(
+                                    self.hwnd,
+                                    "KryonWeb update available",
+                                    &format!("KryonWeb v{} is ready to install.", info.version),
+                                );
+                            }
                             self.update_info = Some(info);
                         }
                         Ok(None) => {
@@ -3355,8 +3469,24 @@ impl App {
                 WebViewEvent::AdBlocked { tab_id } => { self.total_blocked_session += 1; if let Some(t) = self.tabs.by_id_mut(tab_id) { t.blocked_count = t.blocked_count.saturating_add(1); } need_paint = true; }
                 WebViewEvent::AudioStateChanged { tab_id, playing, muted } => { if let Some(t) = self.tabs.by_id_mut(tab_id) { t.is_playing_audio = playing; t.is_muted = muted; } need_paint = true; }
                 WebViewEvent::DownloadUpdated { id, filename, path, url, received, total, state } => {
+                    let prev_state = self.downloads.items.iter().find(|d| d.id == id).map(|d| d.state);
+                    let disp_name = if !filename.is_empty() {
+                        filename.clone()
+                    } else {
+                        self.downloads.items.iter().find(|d| d.id == id).map(|d| d.filename.clone()).unwrap_or_else(|| "Download".to_string())
+                    };
                     self.downloads.add_or_update(id, filename, path, url, received, total, state);
                     let _ = self.downloads.save(&self.storage.downloads_path());
+                    if state == crate::downloads::DownloadState::Completed
+                        && prev_state != Some(crate::downloads::DownloadState::Completed)
+                        && self.config.windows_notifications
+                    {
+                        crate::notify::show_windows_notification(
+                            self.hwnd,
+                            "Download completed",
+                            &format!("{} ({})", disp_name, crate::downloads::format_bytes(received.max(total))),
+                        );
+                    }
                     if !self.panel_open && state == crate::downloads::DownloadState::InProgress { self.panel_open = true; self.panel_tab = PanelTab::Downloads; self.update_layout(); }
                     need_paint = true;
                 }

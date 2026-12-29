@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod backup;
 mod blocker;
 mod brand_ui;
 mod config;
@@ -18,6 +19,7 @@ mod gfx;
 mod http;
 mod i18n;
 mod instance;
+mod notify;
 mod pages;
 mod panel;
 mod passwords;

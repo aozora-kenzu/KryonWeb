@@ -288,6 +288,10 @@ strings! {
     "filter_lists_lbl" => ["Filter Lists (ads.json & hide.css)", "Daftar Filter (ads.json & hide.css)", "Listas de filtros (ads.json y hide.css)", "过滤规则列表（ads.json 与 hide.css）", "Danh sách bộ lọc (ads.json & hide.css)", "Списки фильтров (ads.json и hide.css)"],
     "update_filters_btn" => ["Update Now", "Perbarui", "Actualizar", "立即更新", "Cập nhật", "Обновить"],
     "updating_filters_btn" => ["Updating...", "Memperbarui...", "Actualizando...", "更新中...", "Đang cập nhật...", "Обновление..."],
+    "https_first_lbl" => ["HTTPS-First mode", "Mode HTTPS-First", "Modo HTTPS-First", "HTTPS 优先模式", "Chế độ ưu tiên HTTPS", "Режим HTTPS-First"],
+    "https_first_desc" => ["Automatically upgrade HTTP sites to HTTPS with fallback if unavailable", "Otomatis tingkatkan situs HTTP ke HTTPS dengan fallback bila tidak tersedia", "Actualiza sitios HTTP a HTTPS con respaldo si no está disponible", "自动将 HTTP 网站升级为 HTTPS，不可用时自动回退", "Tự động nâng cấp trang HTTP lên HTTPS và quay lại nếu lỗi", "Автоматически переводить сайты HTTP на HTTPS с откатом при ошибке"],
+    "anti_adblock_lbl" => ["Dismiss anti-adblock overlays", "Tutup layar anti-adblock", "Ocultar avisos anti-bloqueo", "关闭反广告拦截弹窗", "Ẩn thông báo chống chặn quảng cáo", "Скрывать окна анти-адблока"],
+    "anti_adblock_desc" => ["Hide adblock-wall popups and restore page scrolling", "Sembunyikan popup dinding adblock dan pulihkan gulir halaman", "Oculta muros anti-bloqueo y restaura el desplazamiento", "隐藏反广告拦截遮罩并恢复页面滚动", "Ẩn màn hình chặn adblock và khôi phục cuộn trang", "Скрывать блокировщики с просьбой отключить AdBlock и вернуть прокрутку"],
     "stop_autoplay" => ["Stop autoplay", "Hentikan putar otomatis", "Detener reproducción automática", "禁止自动播放", "Chặn tự động phát", "Запретить автовоспроизведение"],
     "stop_autoplay_desc" => ["Video and sound wait until you click the page", "Video dan audio menunggu sampai Anda mengklik halaman", "El video y el audio esperan hasta que hagas clic", "视频和音频需点击页面后才播放", "Video và âm thanh chờ đến khi bạn bấm vào trang", "Видео и звук ждут, пока вы не кликнете по странице"],
     "win_notifications" => ["Windows notifications", "Notifikasi Windows", "Notificaciones de Windows", "Windows 通知", "Thông báo Windows", "Уведомления Windows"],
@@ -367,6 +371,10 @@ strings! {
     "export_bookmarks_desc" => ["An HTML file that other browsers can open", "File HTML yang dapat dibuka oleh browser lain", "Un archivo HTML compatible con otros navegadores", "可供其他浏览器打开的 HTML 文件", "Tệp HTML mà trình duyệt khác có thể mở", "HTML-файл, который откроют другие браузеры"],
     "export_btn" => ["Export", "Ekspor", "Exportar", "导出", "Xuất", "Экспорт"],
     "data_folder_lbl" => ["Data folder", "Folder data", "Carpeta de datos", "数据文件夹", "Thư mục dữ liệu", "Папка данных"],
+    "full_backup_lbl" => ["Full browser backup", "Cadangan browser lengkap", "Copia de seguridad completa", "完整浏览器备份", "Sao lưu trình duyệt đầy đủ", "Полная резервная копия"],
+    "full_backup_desc" => ["Export or restore settings, bookmarks, history, notes, and filters in one file", "Ekspor atau pulihkan pengaturan, markah, riwayat, catatan, dan filter dalam satu file", "Exporta o restaura ajustes, marcadores, historial, notas y filtros en un archivo", "将设置、书签、历史、笔记和规则打包为单个文件导出或恢复", "Xuất hoặc khôi phục cài đặt, dấu trang, lịch sử, ghi chú và bộ lọc trong một tệp", "Экспорт и восстановление настроек, закладок, истории, заметок и фильтров"],
+    "backup_btn" => ["Backup", "Cadangkan", "Respaldar", "备份", "Sao lưu", "Сохранить"],
+    "restore_btn" => ["Restore", "Pulihkan", "Restaurar", "恢复", "Khôi phục", "Восстановить"],
     "open_folder" => ["Open folder", "Buka folder", "Abrir carpeta", "打开文件夹", "Mở thư mục", "Открыть папку"],
 
     // Settings: About

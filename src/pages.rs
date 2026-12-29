@@ -98,6 +98,8 @@ pub enum PageAction {
     ToggleEasyList,
     ToggleEasyPrivacy,
     UpdateFilterLists,
+    ToggleHttpsFirst,
+    ToggleAntiAdblock,
     ToggleStopAutoplay,
     ToggleNotifications,
     ClearHistory,
@@ -121,6 +123,8 @@ pub enum PageAction {
     ImportBookmarks,
     ImportPasswords,
     ExportBookmarks,
+    ExportFullBackup,
+    ImportFullBackup,
     ToggleAutoCheckUpdates,
     ReplayWelcomeTour,
     CheckForUpdates,
@@ -903,6 +907,10 @@ pub fn paint_settings_page(
             draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(126), top: y + s(10), right, bottom: y + s(42) }, fl_lbl, PageAction::UpdateFilterLists);
             y += s(62); divider(y); y += s(6);
 
+            draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "https_first_lbl"), tr(lang, "https_first_desc"), config.https_first, PageAction::ToggleHttpsFirst);
+            y += s(60); divider(y); y += s(6);
+            draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "anti_adblock_lbl"), tr(lang, "anti_adblock_desc"), config.anti_adblock_dismiss, PageAction::ToggleAntiAdblock);
+            y += s(60); divider(y); y += s(6);
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "stop_autoplay"), tr(lang, "stop_autoplay_desc"), config.stop_autoplay, PageAction::ToggleStopAutoplay);
             y += s(60); divider(y); y += s(6);
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "win_notifications"), tr(lang, "win_notifications_desc"), config.windows_notifications, PageAction::ToggleNotifications);
@@ -1170,6 +1178,12 @@ pub fn paint_settings_page(
             draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "export_bookmarks"), RECT { left, top: y + s(6), right: right - s(120), bottom: y + s(28) }, theme.text_primary);
             draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "export_bookmarks_desc"), RECT { left, top: y + s(28), right: right - s(120), bottom: y + s(46) }, theme.text_muted);
             draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(92), top: y + s(8), right, bottom: y + s(40) }, tr(lang, "export_btn"), PageAction::ExportBookmarks);
+            y += s(58); divider(y); y += s(8);
+
+            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "full_backup_lbl"), RECT { left, top: y + s(6), right: right - s(210), bottom: y + s(28) }, theme.text_primary);
+            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "full_backup_desc"), RECT { left, top: y + s(28), right: right - s(210), bottom: y + s(46) }, theme.text_muted);
+            draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(202), top: y + s(8), right: right - s(106), bottom: y + s(40) }, tr(lang, "backup_btn"), PageAction::ExportFullBackup);
+            draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(98), top: y + s(8), right, bottom: y + s(40) }, tr(lang, "restore_btn"), PageAction::ImportFullBackup);
             y += s(58); divider(y); y += s(8);
 
             draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "data_folder_lbl"), RECT { left, top: y + s(6), right: right - s(130), bottom: y + s(28) }, theme.text_primary);

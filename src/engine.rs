@@ -2,7 +2,7 @@ use crate::blocker::Blocker;
 use crate::config::{doh_template_for_config, AppConfig, Storage};
 use crate::downloads::DownloadState;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -19,6 +19,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
@@ -47,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow,
 pub const WM_APP_WEBVIEW_EVENT: u32 = WM_APP + 1;
 
 const COSMETIC_JS: &str = include_str!("../assets/cosmetic.js");
+const ANTI_ADBLOCK_JS: &str = include_str!("../assets/anti_adblock.js");
 const JSON_VIEWER_JS: &str = include_str!("../assets/json_viewer.js");
 const CWS_HELPER_JS: &str = include_str!("../assets/cws_helper.js");
 
@@ -190,6 +192,8 @@ struct PendingExtPopup {
 pub struct EngineConfig {
     pub adblock_enabled: bool,
     pub cosmetic_adblock: bool,
+    pub anti_adblock_dismiss: bool,
+    pub https_first: bool,
     pub darken_websites: bool,
     pub hardware_acceleration: bool,
     pub force_smooth_animations: bool,
@@ -207,6 +211,8 @@ impl EngineConfig {
         Self {
             adblock_enabled: cfg.adblock_enabled,
             cosmetic_adblock: cfg.cosmetic_adblock,
+            anti_adblock_dismiss: cfg.anti_adblock_dismiss,
+            https_first: cfg.https_first,
             darken_websites: cfg.darken_websites,
             hardware_acceleration: cfg.hardware_acceleration,
             force_smooth_animations: cfg.force_smooth_animations,
@@ -281,6 +287,10 @@ pub struct WebViewManager {
     storage: Storage,
     blocker: Rc<RefCell<Blocker>>,
     cosmetic_enabled: bool,
+    anti_adblock_enabled: Rc<RefCell<bool>>,
+    https_first: Rc<RefCell<bool>>,
+    https_bypass_hosts: Rc<RefCell<HashSet<String>>>,
+    pending_https_upgrades: Rc<RefCell<HashMap<u64, (String, String)>>>,
     darken_websites: bool,
     hardware_acceleration: bool,
     motion_prefs: Rc<RefCell<(bool, bool)>>,
@@ -323,6 +333,10 @@ impl WebViewManager {
             storage,
             blocker: Rc::new(RefCell::new(blocker)),
             cosmetic_enabled: cfg.cosmetic_adblock,
+            anti_adblock_enabled: Rc::new(RefCell::new(cfg.anti_adblock_dismiss)),
+            https_first: Rc::new(RefCell::new(cfg.https_first)),
+            https_bypass_hosts: Rc::new(RefCell::new(HashSet::new())),
+            pending_https_upgrades: Rc::new(RefCell::new(HashMap::new())),
             darken_websites: cfg.darken_websites,
             hardware_acceleration: cfg.hardware_acceleration,
             motion_prefs: Rc::new(RefCell::new((cfg.force_smooth_animations, cfg.reduced_motion))),
@@ -421,6 +435,35 @@ impl WebViewManager {
 
     pub fn set_shortcuts(&self, map: crate::shortcuts::ShortcutMap) {
         *self.shortcut_map.borrow_mut() = map;
+    }
+
+    pub fn set_https_first(&self, enabled: bool) {
+        let was_enabled = *self.https_first.borrow();
+        *self.https_first.borrow_mut() = enabled;
+        if enabled && !was_enabled {
+            self.https_bypass_hosts.borrow_mut().clear();
+        }
+    }
+
+    pub fn set_anti_adblock_enabled(&self, enabled: bool) {
+        *self.anti_adblock_enabled.borrow_mut() = enabled;
+        let flag_js = HSTRING::from(format!(
+            "window.__kryonAntiAdblockEnabled = {};",
+            if enabled { "true" } else { "false" }
+        ));
+        let inject_now = enabled && self.blocker.borrow().enabled;
+        let script_js = HSTRING::from(ANTI_ADBLOCK_JS);
+        let map = self.controllers.borrow();
+        for tc in map.values() {
+            let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+            unsafe {
+                let _ = tc.webview.ExecuteScript(&flag_js, &noop);
+                if inject_now {
+                    let noop2 = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+                    let _ = tc.webview.ExecuteScript(&script_js, &noop2);
+                }
+            }
+        }
     }
 
     pub fn set_download_folder(&mut self, folder: String) {
@@ -971,6 +1014,7 @@ impl WebViewManager {
     pub fn close_tab(&mut self, tab_id: u64) {
         self.pending.remove(&tab_id);
         self.creating.borrow_mut().remove(&tab_id);
+        self.pending_https_upgrades.borrow_mut().remove(&tab_id);
         if *self.active_visible_tab.borrow() == Some(tab_id) {
             *self.active_visible_tab.borrow_mut() = None;
         }
@@ -1380,6 +1424,10 @@ impl WebViewManager {
         let darken_websites = self.darken_websites;
         let motion_prefs = Rc::clone(&self.motion_prefs);
         let shortcut_map = Rc::clone(&self.shortcut_map);
+        let anti_adblock_enabled = Rc::clone(&self.anti_adblock_enabled);
+        let https_first = Rc::clone(&self.https_first);
+        let https_bypass_hosts = Rc::clone(&self.https_bypass_hosts);
+        let pending_https_upgrades = Rc::clone(&self.pending_https_upgrades);
         let dl_folder = self.download_folder.clone();
         let extensions_enabled = self.extensions_enabled;
         let extensions_loaded = Rc::clone(&self.extensions_loaded);
@@ -1456,6 +1504,18 @@ impl WebViewManager {
                     }
                 }
 
+                // Inject anti-adblock overlay dismisser script
+                if *anti_adblock_enabled.borrow() && blocker.borrow().enabled {
+                    let js_w = HSTRING::from(ANTI_ADBLOCK_JS);
+                    let noop =
+                        AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                            |_hr, _id| Ok(()),
+                        ));
+                    unsafe {
+                        let _ = webview.AddScriptToExecuteOnDocumentCreated(&js_w, &noop);
+                    }
+                }
+
                 if darken_websites {
                     let js_w = HSTRING::from(DARKEN_CSS_JS);
                     let noop = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_hr, _id| Ok(())));
@@ -1511,6 +1571,9 @@ impl WebViewManager {
                     &dl_folder,
                     &motion_prefs,
                     &shortcut_map,
+                    &https_first,
+                    &https_bypass_hosts,
+                    &pending_https_upgrades,
                     webapp_scope_url.clone(),
                     &events,
                 );
@@ -1677,6 +1740,9 @@ fn attach_handlers(
     download_folder: &str,
     motion_prefs: &Rc<RefCell<(bool, bool)>>,
     shortcut_map: &Rc<RefCell<crate::shortcuts::ShortcutMap>>,
+    https_first: &Rc<RefCell<bool>>,
+    https_bypass_hosts: &Rc<RefCell<HashSet<String>>>,
+    pending_https_upgrades: &Rc<RefCell<HashMap<u64, (String, String)>>>,
     webapp_scope_url: Option<String>,
     events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
 ) {
@@ -1685,7 +1751,10 @@ fn attach_handlers(
     // NavigationStarting
     {
         let events = Rc::clone(events);
-        let h = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+        let https_first = Rc::clone(https_first);
+        let https_bypass_hosts = Rc::clone(https_bypass_hosts);
+        let pending_https_upgrades = Rc::clone(pending_https_upgrades);
+        let h = NavigationStartingEventHandler::create(Box::new(move |sender, args| {
             let Some(args) = args else { return Ok(()) };
             let mut uri = PWSTR::null();
             unsafe {
@@ -1705,6 +1774,21 @@ fn attach_handlers(
                             return Ok(());
                         }
                     }
+                    if *https_first.borrow() {
+                        if let Some((https_url, host_lower)) =
+                            upgrade_http_to_https_if_eligible(&url, &https_bypass_hosts.borrow())
+                        {
+                            if let Some(wv) = sender {
+                                pending_https_upgrades
+                                    .borrow_mut()
+                                    .insert(tab_id, (host_lower, url));
+                                let _ = args.SetCancel(true);
+                                let next = HSTRING::from(&https_url);
+                                let _ = wv.Navigate(&next);
+                                return Ok(());
+                            }
+                        }
+                    }
                     push_event(&events, hwnd, WebViewEvent::NavigationStarting { tab_id, url });
                 }
             }
@@ -1720,8 +1804,35 @@ fn attach_handlers(
         let events = Rc::clone(events);
         let motion_prefs = Rc::clone(motion_prefs);
         let site_blocker = Rc::clone(blocker);
-        let h = NavigationCompletedEventHandler::create(Box::new(move |sender, _args| {
+        let https_bypass_hosts = Rc::clone(https_bypass_hosts);
+        let pending_https_upgrades = Rc::clone(pending_https_upgrades);
+        let h = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
             let (mut back, mut fwd) = (false, false);
+            let mut nav_ok = true;
+            let mut err_status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+            if let Some(args) = args {
+                unsafe {
+                    let mut ok = windows::core::BOOL(1);
+                    if args.IsSuccess(&mut ok).is_ok() {
+                        nav_ok = ok.as_bool();
+                    }
+                    let _ = args.WebErrorStatus(&mut err_status);
+                }
+            }
+            if let Some((host_lower, orig_http_url)) =
+                pending_https_upgrades.borrow_mut().remove(&tab_id)
+            {
+                if !nav_ok && err_status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                    https_bypass_hosts.borrow_mut().insert(host_lower);
+                    if let Some(wv) = sender {
+                        let fallback = HSTRING::from(&orig_http_url);
+                        unsafe {
+                            let _ = wv.Navigate(&fallback);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             if let Some(wv) = sender {
                 let (fs, rm) = *motion_prefs.borrow();
                 apply_motion_cdp(&wv, fs, rm);
@@ -2432,6 +2543,84 @@ fn pwstr_to_string(ptr: PWSTR) -> String {
     s
 }
 
+fn is_local_or_private_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" {
+        return true;
+    }
+    if h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".lan")
+        || h.ends_with(".home")
+        || h.ends_with(".internal")
+    {
+        return true;
+    }
+    // IPv6 literal
+    if let Some(inner) = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner == "::1"
+            || inner.starts_with("fe80:")
+            || inner.starts_with("fc")
+            || inner.starts_with("fd");
+    }
+    // Single-label intranet hostname
+    if !h.contains('.') {
+        return true;
+    }
+    // IPv4 loopback / private / link-local
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() == 4 {
+        if let (Ok(a), Ok(b), Ok(_c), Ok(_d)) = (
+            parts[0].parse::<u8>(),
+            parts[1].parse::<u8>(),
+            parts[2].parse::<u8>(),
+            parts[3].parse::<u8>(),
+        ) {
+            return a == 0
+                || a == 10
+                || a == 127
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168);
+        }
+    }
+    false
+}
+
+/// Upgrades public `http://` URLs to `https://` unless the host is local/private or bypassed.
+pub fn upgrade_http_to_https_if_eligible(
+    url: &str,
+    bypassed_hosts: &HashSet<String>,
+) -> Option<(String, String)> {
+    if url.len() < 8 || !url[..7].eq_ignore_ascii_case("http://") {
+        return None;
+    }
+    let rest = &url[7..];
+    let authority_end = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_part = if let Some(at) = authority.rfind('@') {
+        &authority[at + 1..]
+    } else {
+        authority
+    };
+    let host = if host_part.starts_with('[') {
+        host_part
+            .find(']')
+            .map(|end| &host_part[..=end])
+            .unwrap_or(host_part)
+    } else {
+        host_part.split(':').next().unwrap_or(host_part)
+    };
+    let host_lower = host.trim().to_ascii_lowercase();
+    if host_lower.is_empty() || is_local_or_private_host(&host_lower) {
+        return None;
+    }
+    if bypassed_hosts.contains(&host_lower) {
+        return None;
+    }
+    Some((format!("https://{rest}"), host_lower))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2458,5 +2647,28 @@ mod tests {
         assert!(is_browser_shortcut(b'T' as u32, true, false, false));
         assert!(is_browser_shortcut(b'W' as u32, true, false, false));
         assert!(is_browser_shortcut(b'L' as u32, true, false, false));
+    }
+
+    #[test]
+    fn https_first_upgrades_public_http_and_skips_local_private_and_bypassed() {
+        let mut bypassed = HashSet::new();
+        bypassed.insert("http-only.example".to_string());
+
+        let up = upgrade_http_to_https_if_eligible("http://Example.com/path?a=1", &bypassed)
+            .expect("should upgrade public http");
+        assert_eq!(up.0, "https://Example.com/path?a=1");
+        assert_eq!(up.1, "example.com");
+
+        assert!(upgrade_http_to_https_if_eligible("https://example.com/", &bypassed).is_none());
+        assert!(upgrade_http_to_https_if_eligible("http://http-only.example/test", &bypassed).is_none());
+        assert!(upgrade_http_to_https_if_eligible("http://localhost:8080/app", &bypassed).is_none());
+        assert!(upgrade_http_to_https_if_eligible("http://127.0.0.1:3000/", &bypassed).is_none());
+        assert!(upgrade_http_to_https_if_eligible("http://192.168.1.1/", &bypassed).is_none());
+        assert!(upgrade_http_to_https_if_eligible("http://10.0.0.5/", &bypassed).is_none());
+        assert!(upgrade_http_to_https_if_eligible("http://172.16.4.2/", &bypassed).is_none());
+        assert!(upgrade_http_to_https_if_eligible("http://169.254.1.2/", &bypassed).is_none());
+        assert!(upgrade_http_to_https_if_eligible("http://[::1]:5000/", &bypassed).is_none());
+        assert!(upgrade_http_to_https_if_eligible("http://nas.local/", &bypassed).is_none());
+        assert!(upgrade_http_to_https_if_eligible("http://intranet/", &bypassed).is_none());
     }
 }
