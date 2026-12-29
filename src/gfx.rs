@@ -686,6 +686,11 @@ impl Canvas {
         draw_svg_icon(self.graphics, svg, cx, cy, s, stroke, color, alpha, fill);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_hugeicon_rotated(&self, svg: &str, cx: f32, cy: f32, s: f32, stroke: f32, color: Rgb, alpha: u8, fill: bool, angle_deg: f32) {
+        crate::svg_icon::draw_svg_icon_rotated(self.graphics, svg, cx, cy, s, stroke, color, alpha, fill, angle_deg);
+    }
+
     pub fn icon_check(&self, cx: f32, cy: f32, s: f32, stroke: f32, color: Rgb, alpha: u8) {
         self.draw_hugeicon(include_str!("../assets/icons/tick-02.svg"), cx, cy, s, stroke, color, alpha, false);
     }
@@ -940,6 +945,11 @@ impl Canvas {
 
     pub fn icon_reload(&self, cx: f32, cy: f32, s: f32, stroke: f32, color: Rgb, alpha: u8) {
         self.draw_hugeicon(include_str!("../assets/icons/reload.svg"), cx, cy, s, stroke, color, alpha, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn icon_reload_rotated(&self, cx: f32, cy: f32, s: f32, stroke: f32, color: Rgb, alpha: u8, angle_deg: f32) {
+        self.draw_hugeicon_rotated(include_str!("../assets/icons/reload.svg"), cx, cy, s, stroke, color, alpha, false, angle_deg);
     }
 
     pub fn icon_close(&self, cx: f32, cy: f32, s: f32, stroke: f32, color: Rgb, alpha: u8) {

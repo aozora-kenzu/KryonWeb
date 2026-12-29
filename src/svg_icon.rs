@@ -18,6 +18,17 @@ pub enum PathCmd {
     Ellipse(f32, f32, f32, f32),
 }
 
+/// Rotates an SVG viewBox point `(x, y)` around center `(12.0, 12.0)` by `angle_deg` degrees clockwise.
+pub fn rotate_svg_point(x: f32, y: f32, angle_deg: f32) -> (f32, f32) {
+    if angle_deg.abs() < 0.001 {
+        return (x, y);
+    }
+    let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
+    let dx = x - 12.0;
+    let dy = y - 12.0;
+    (12.0 + dx * cos_a - dy * sin_a, 12.0 + dx * sin_a + dy * cos_a)
+}
+
 /// Render Hugeicons SVG (viewBox 24x24) langsung ke GDI+ GpGraphics tanpa library eksternal.
 pub fn draw_svg_icon(
     graphics: *mut GpGraphics,
@@ -30,6 +41,23 @@ pub fn draw_svg_icon(
     alpha: u8,
     fill: bool,
 ) {
+    draw_svg_icon_rotated(graphics, svg, cx, cy, size, stroke, color, alpha, fill, 0.0);
+}
+
+/// Render Hugeicons SVG (viewBox 24x24) diputar `angle_deg` derajat di sekitar titik tengah ikon.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_svg_icon_rotated(
+    graphics: *mut GpGraphics,
+    svg: &str,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    stroke: f32,
+    color: Rgb,
+    alpha: u8,
+    fill: bool,
+    angle_deg: f32,
+) {
     let cmds = parse_svg_commands(svg);
     if cmds.is_empty() || graphics.is_null() {
         return;
@@ -38,8 +66,10 @@ pub fn draw_svg_icon(
     let scale = size / 24.0;
     let ox = cx - size * 0.5;
     let oy = cy - size * 0.5;
-    let tx = |x: f32| ox + x * scale;
-    let ty = |y: f32| oy + y * scale;
+    let tx_pt = |x: f32, y: f32| {
+        let (rx, ry) = rotate_svg_point(x, y, angle_deg);
+        (ox + rx * scale, oy + ry * scale)
+    };
 
     unsafe {
         let mut path: *mut GpPath = ptr::null_mut();
@@ -59,22 +89,18 @@ pub fn draw_svg_icon(
                     start_y = y;
                 }
                 PathCmd::LineTo(x, y) => {
-                    let _ = GdipAddPathLine(path, tx(cur_x), ty(cur_y), tx(x), ty(y));
+                    let (sx, sy) = tx_pt(cur_x, cur_y);
+                    let (ex, ey) = tx_pt(x, y);
+                    let _ = GdipAddPathLine(path, sx, sy, ex, ey);
                     cur_x = x;
                     cur_y = y;
                 }
                 PathCmd::CubicTo(x1, y1, x2, y2, x, y) => {
-                    let _ = GdipAddPathBezier(
-                        path,
-                        tx(cur_x),
-                        ty(cur_y),
-                        tx(x1),
-                        ty(y1),
-                        tx(x2),
-                        ty(y2),
-                        tx(x),
-                        ty(y),
-                    );
+                    let (sx, sy) = tx_pt(cur_x, cur_y);
+                    let (cx1, cy1) = tx_pt(x1, y1);
+                    let (cx2, cy2) = tx_pt(x2, y2);
+                    let (ex, ey) = tx_pt(x, y);
+                    let _ = GdipAddPathBezier(path, sx, sy, cx1, cy1, cx2, cy2, ex, ey);
                     cur_x = x;
                     cur_y = y;
                 }
@@ -85,10 +111,11 @@ pub fn draw_svg_icon(
                 }
                 PathCmd::Ellipse(ex, ey, rx, ry) => {
                     let _ = GdipStartPathFigure(path);
+                    let (rex, rey) = rotate_svg_point(ex, ey, angle_deg);
                     let _ = GdipAddPathEllipse(
                         path,
-                        tx(ex - rx),
-                        ty(ey - ry),
+                        ox + (rex - rx) * scale,
+                        oy + (rey - ry) * scale,
                         rx * 2.0 * scale,
                         ry * 2.0 * scale,
                     );
@@ -664,5 +691,21 @@ mod tests {
             let cmds = parse_svg_commands(svg);
             assert!(!cmds.is_empty(), "SVG #{idx} produced empty commands");
         }
+    }
+
+    #[test]
+    fn rotates_svg_points_around_viewbox_center() {
+        let eps = 0.001;
+        let p0 = rotate_svg_point(12.0, 2.0, 0.0);
+        assert!((p0.0 - 12.0).abs() < eps && (p0.1 - 2.0).abs() < eps);
+
+        let p90 = rotate_svg_point(12.0, 2.0, 90.0);
+        assert!((p90.0 - 22.0).abs() < eps && (p90.1 - 12.0).abs() < eps);
+
+        let p180 = rotate_svg_point(12.0, 2.0, 180.0);
+        assert!((p180.0 - 12.0).abs() < eps && (p180.1 - 22.0).abs() < eps);
+
+        let p360 = rotate_svg_point(12.0, 2.0, 360.0);
+        assert!((p360.0 - 12.0).abs() < eps && (p360.1 - 2.0).abs() < eps);
     }
 }

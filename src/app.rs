@@ -218,6 +218,7 @@ pub struct App {
     start_edit_brush: HBRUSH,
     start_edit_bg: theme::Rgb,
     hover: HitTarget,
+    pressed: HitTarget,
     tracking_mouse: bool,
     edit_focused: bool,
     start_edit_focused: bool,
@@ -266,6 +267,7 @@ pub struct App {
     load_progress: f32,
     load_fade: f32,
     load_phase: f32,
+    reload_kick: f32,
     load_timer_active: bool,
     ext_popup_hwnd: Option<HWND>,
     ext_popup_ext_idx: Option<usize>,
@@ -488,14 +490,22 @@ impl App {
             config.easylist_enabled,
             config.easyprivacy_enabled,
         );
-        let ext_paths: Vec<String> = extensions.items.iter().filter(|e| e.enabled).map(|e| e.path.clone()).collect();
+        let startup_exts: Vec<crate::engine::StartupExtension> = extensions
+            .items
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| crate::engine::StartupExtension {
+                path: e.path.clone(),
+                runtime_id: e.runtime_id.clone(),
+            })
+            .collect();
         let disabled_ext_ids: Vec<String> = extensions
             .items
             .iter()
             .filter(|e| !e.enabled && !e.runtime_id.is_empty())
             .map(|e| e.runtime_id.clone())
             .collect();
-        let mut engine_cfg = EngineConfig::from_app(&config, ext_paths);
+        let mut engine_cfg = EngineConfig::from_app(&config, startup_exts);
         engine_cfg.disabled_extension_ids = disabled_ext_ids;
         let mut engine = WebViewManager::new(hwnd, storage.clone(), engine_cfg);
         engine.set_next_download_id(max_browser_dl_id.saturating_add(1).max(1));
@@ -622,6 +632,7 @@ impl App {
             start_edit_brush,
             start_edit_bg,
             hover: HitTarget::None,
+            pressed: HitTarget::None,
             tracking_mouse: false,
             edit_focused: false,
             start_edit_focused: false,
@@ -670,6 +681,7 @@ impl App {
             load_progress: 0.0,
             load_fade: 0.0,
             load_phase: 0.0,
+            reload_kick: 0.0,
             load_timer_active: false,
             ext_popup_hwnd: None,
             ext_popup_ext_idx: None,
@@ -845,6 +857,17 @@ impl App {
         }
     }
 
+    fn trigger_reload_feedback(&mut self) {
+        self.reload_kick = 1.0;
+        if !self.load_timer_active {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_LOAD_ANIM, 33, None);
+            }
+            self.load_timer_active = true;
+        }
+        self.invalidate();
+    }
+
     fn start_loading_anim(&mut self) {
         self.load_progress = 0.14;
         self.load_fade = 1.0;
@@ -862,6 +885,11 @@ impl App {
         let phase_step = if self.config.reduced_motion { 4.0 } else { 14.0 };
         self.load_phase = (self.load_phase + phase_step) % 360.0;
 
+        if self.reload_kick > 0.001 {
+            let kick_step = if self.config.reduced_motion { 0.22 } else { 0.085 };
+            self.reload_kick = (self.reload_kick - kick_step).max(0.0);
+        }
+
         if active_loading {
             self.load_fade = 1.0;
             let remain = (0.88 - self.load_progress).max(0.0);
@@ -873,9 +901,10 @@ impl App {
             }
         }
 
-        if !any_loading && self.load_fade <= 0.01 {
+        if !any_loading && self.load_fade <= 0.01 && self.reload_kick <= 0.001 {
             self.load_fade = 0.0;
             self.load_progress = 0.0;
+            self.reload_kick = 0.0;
             if self.load_timer_active {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), TIMER_LOAD_ANIM);
@@ -2404,7 +2433,16 @@ impl App {
             }
             PopupAction::WebBack(tid) => self.engine.go_back(tid),
             PopupAction::WebForward(tid) => self.engine.go_forward(tid),
-            PopupAction::WebReload(tid) => self.engine.reload(tid),
+            PopupAction::WebReload(tid) => {
+                if tid == self.tabs.active().id {
+                    self.trigger_reload_feedback();
+                    if !is_internal_url(&self.tabs.active().url) {
+                        self.tabs.active_mut().is_loading = true;
+                        self.start_loading_anim();
+                    }
+                }
+                self.engine.reload(tid);
+            }
             PopupAction::WebViewSource(url) => {
                 if !url.is_empty() && !url.starts_with("view-source:") {
                     self.open_new_tab(&format!("view-source:{url}"), false);
@@ -3281,6 +3319,7 @@ impl App {
                 ShortcutAction::ReloadPage => {
                     if !is_internal_url(&self.tabs.active().url) {
                         self.tabs.active_mut().is_loading = true;
+                        self.trigger_reload_feedback();
                         self.start_loading_anim();
                         self.engine.reload(self.tabs.active().id);
                     }
@@ -3332,6 +3371,7 @@ impl App {
         if vk == VK_F5 {
             if !is_internal_url(&self.tabs.active().url) {
                 self.tabs.active_mut().is_loading = true;
+                self.trigger_reload_feedback();
                 self.start_loading_anim();
                 self.engine.reload(self.tabs.active().id);
             }
@@ -4740,7 +4780,7 @@ impl App {
                             self.panel_max_scroll = 0;
                         } else {
                             let drag_vis = self.tab_drag.as_ref().filter(|d| d.active).map(|d| self.compute_tab_drag_target(d).0);
-                            paint_chrome(buf.hdc(), &canvas, &self.assets, &self.layout, &self.theme, self.lang, &self.config, &self.tabs, &self.bookmarks, &self.extensions, &self.ext_icons, &self.tab_favicons, &self.host_favicons, self.account.as_ref(), self.account_avatar_img.as_ref(), self.hover, self.edit_focused, is_bm, is_max, ram_total.round() as u32, mem_ratio, self.vtab_scroll, self.panel_open, self.load_progress, self.load_fade, self.load_phase, drag_vis.as_ref());
+                            paint_chrome(buf.hdc(), &canvas, &self.assets, &self.layout, &self.theme, self.lang, &self.config, &self.tabs, &self.bookmarks, &self.extensions, &self.ext_icons, &self.tab_favicons, &self.host_favicons, self.account.as_ref(), self.account_avatar_img.as_ref(), self.hover, self.pressed, self.edit_focused, is_bm, is_max, ram_total.round() as u32, mem_ratio, self.vtab_scroll, self.panel_open, self.load_progress, self.load_fade, self.load_phase, self.reload_kick, drag_vis.as_ref());
 
                             if is_newtab_url(&active_url) {
                                 paint_start_page(buf.hdc(), &canvas, &self.assets, &self.layout, &self.theme, self.lang, &self.config, &self.bookmarks, self.custom_wp_img.as_ref(), self.hover, self.tabs.active().is_private, mem_ratio);
@@ -4926,13 +4966,16 @@ impl App {
                 if loading {
                     self.engine.stop(id);
                     if let Some(t) = self.tabs.by_id_mut(id) { t.is_loading = false; }
+                    self.reload_kick = 0.0;
                     self.load_progress = 1.0;
                     self.invalidate();
                 } else if !internal {
                     if let Some(t) = self.tabs.by_id_mut(id) { t.is_loading = true; }
+                    self.trigger_reload_feedback();
                     self.start_loading_anim();
                     self.engine.reload(id);
-                    self.invalidate();
+                } else {
+                    self.trigger_reload_feedback();
                 }
             }
             HitTarget::Home => { let h = self.config.home_page.clone(); self.navigate_active(&h); }
@@ -5318,6 +5361,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 app.update_layout();
                 dirty = true;
             }
+            if app.pressed != HitTarget::None {
+                app.pressed = HitTarget::None;
+                dirty = true;
+            }
             if app.hover != HitTarget::None || app.panel_hover_idx.is_some() || app.page_hover_idx.is_some() {
                 app.hover = HitTarget::None; app.panel_hover_idx = None; app.page_hover_idx = None;
                 dirty = true;
@@ -5338,6 +5385,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
             let hit = app.layout.hit_test(x, y, is_newtab_url(&app.tabs.active().url));
+            app.pressed = hit;
+            if hit != HitTarget::None {
+                app.invalidate();
+            }
             if hit == HitTarget::Omnibox {
                 app.focus_omnibox();
             } else if hit == HitTarget::StartSearch {
@@ -5359,6 +5410,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_LBUTTONUP => {
             let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+            let had_press = app.pressed != HitTarget::None;
+            app.pressed = HitTarget::None;
+            if had_press {
+                app.invalidate();
+            }
             if let Some(mut drag) = app.tab_drag.take() {
                 let _ = ReleaseCapture();
                 drag.cur_x = x;
@@ -5382,7 +5438,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            if app.tab_drag.take().is_some() {
+            let changed = app.tab_drag.take().is_some() || app.pressed != HitTarget::None;
+            app.pressed = HitTarget::None;
+            if changed {
                 app.invalidate();
             }
             LRESULT(0)

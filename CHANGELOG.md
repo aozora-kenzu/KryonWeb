@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-30
+WebApp Cold-Start Fix, Shield Stamp Cache, and Animated Refresh Button
+
+### Added
+- **Animated Refresh / Reload Button (`src/ui.rs`, `src/app.rs`, `src/svg_icon.rs`, `src/gfx.rs`):** Added tactile press feedback (`-25°` pre-cock + accent highlight), eased `360°` click-spin with fading accent pulse ring on click/F5/reload, hover `+28°` micro-tilt, orbiting loading arc around the Stop (`×`) button, and dynamic `"Stop loading"` tooltip in both Normal Browser and Web App headers.
+
+### Changed
+- **Faster Cold Startup with Persisted Extension & Shield Stamp Cache (`src/engine.rs`, `src/app.rs`):** Reconciles already-installed WebView2 profile extensions by persisted `runtime_id` and tracks KryonWeb Shield's on-disk signature (`shield_loaded.stamp`) so `AddBrowserExtension` and 4.19 MB MV3 DNR re-indexing are skipped when unchanged.
+
+### Fixed
+- **Fixed Blank Web App & Cold-Start URL Stall (`src/engine.rs`):** Gated initial `ICoreWebView2::Navigate` behind a unified one-time `ExtSyncState` extension reconciliation barrier so Edge WebView2 no longer aborts the first uncommitted navigation (`DidFinishNavigation uncommitted navigation: 2`) during startup extension loading, fixing taskbar Web Apps (such as YouTube) hanging on a dark blank screen.
+
 ## [1.0.2] - 2026-12-30
 MV3 Shield, Tab Groups, Multi-Profile, 12 Languages, and RAM Optimization
 

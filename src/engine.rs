@@ -214,6 +214,18 @@ struct PendingDownloadPrompt {
     deferral: ICoreWebView2Deferral,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupExtension {
+    pub path: String,
+    pub runtime_id: String,
+}
+
+enum ExtSyncState {
+    NotStarted,
+    InProgress(Vec<Box<dyn FnOnce()>>),
+    Done,
+}
+
 #[derive(Clone)]
 pub struct EngineConfig {
     pub adblock_enabled: bool,
@@ -233,12 +245,12 @@ pub struct EngineConfig {
     pub custom_doh_url: String,
     pub extensions_enabled: bool,
     pub language: String,
-    pub extension_paths: Vec<String>,
+    pub startup_extensions: Vec<StartupExtension>,
     pub disabled_extension_ids: Vec<String>,
 }
 
 impl EngineConfig {
-    pub fn from_app(cfg: &AppConfig, extension_paths: Vec<String>) -> Self {
+    pub fn from_app(cfg: &AppConfig, startup_extensions: Vec<StartupExtension>) -> Self {
         Self {
             adblock_enabled: cfg.adblock_enabled,
             cosmetic_adblock: cfg.cosmetic_adblock,
@@ -257,7 +269,7 @@ impl EngineConfig {
             custom_doh_url: cfg.custom_doh_url.clone(),
             extensions_enabled: cfg.extensions_enabled,
             language: cfg.language.clone(),
-            extension_paths,
+            startup_extensions,
             disabled_extension_ids: Vec::new(),
         }
     }
@@ -562,11 +574,10 @@ pub struct WebViewManager {
     custom_doh_url: String,
     extensions_enabled: bool,
     language: String,
-    startup_extensions: Vec<String>,
+    startup_extensions: Vec<StartupExtension>,
     disabled_extension_ids: Vec<String>,
-    extensions_loaded: Rc<RefCell<bool>>,
+    ext_sync: Rc<RefCell<ExtSyncState>>,
     loaded_extensions: Rc<RefCell<HashMap<String, ICoreWebView2BrowserExtension>>>,
-    shield_loaded: Rc<RefCell<bool>>,
     shield_extension: Rc<RefCell<Option<ICoreWebView2BrowserExtension>>>,
     events: Rc<RefCell<VecDeque<WebViewEvent>>>,
     env_normal: Rc<RefCell<Option<ICoreWebView2Environment>>>,
@@ -618,11 +629,10 @@ impl WebViewManager {
             custom_doh_url: cfg.custom_doh_url,
             extensions_enabled: cfg.extensions_enabled,
             language: cfg.language,
-            startup_extensions: cfg.extension_paths,
+            startup_extensions: cfg.startup_extensions,
             disabled_extension_ids: cfg.disabled_extension_ids,
-            extensions_loaded: Rc::new(RefCell::new(false)),
+            ext_sync: Rc::new(RefCell::new(ExtSyncState::NotStarted)),
             loaded_extensions: Rc::new(RefCell::new(HashMap::new())),
-            shield_loaded: Rc::new(RefCell::new(false)),
             shield_extension: Rc::new(RefCell::new(None)),
             events: Rc::new(RefCell::new(VecDeque::new())),
             env_normal: Rc::new(RefCell::new(None)),
@@ -680,6 +690,7 @@ impl WebViewManager {
 
     pub fn reload_shield_rules_and_extension(&mut self) {
         let shield_dir = self.storage.shield_dir();
+        let stamp_path = self.storage.webview_default_dir().join("shield_loaded.stamp");
         let custom_path = self.storage.custom_filters_path();
         self.blocker.borrow_mut().reload_from_shield(&shield_dir, &custom_path);
         let enabled = self.blocker.borrow().enabled;
@@ -690,22 +701,30 @@ impl WebViewManager {
             .find(|c| !c.is_private)
             .map(|c| c.webview.clone());
         let Some(webview) = webview_opt else {
-            *self.shield_loaded.borrow_mut() = false;
+            let _ = std::fs::remove_file(&stamp_path);
+            let mut st = self.ext_sync.borrow_mut();
+            if matches!(*st, ExtSyncState::Done) {
+                *st = ExtSyncState::NotStarted;
+            }
             return;
         };
         let slot = Rc::clone(&self.shield_extension);
         let old_ext = slot.borrow_mut().take();
-        *self.shield_loaded.borrow_mut() = true;
         if let Some(ext) = old_ext {
+            let wv_cb = webview.clone();
+            let sd_cb = shield_dir.clone();
+            let sp_cb = stamp_path.clone();
+            let sl_cb = Rc::clone(&slot);
             let cb = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_hr| {
-                load_shield_extension_on_webview(&webview, &shield_dir, enabled, &slot);
+                load_shield_extension_with_cb(&wv_cb, &sd_cb, &sp_cb, enabled, &sl_cb, Box::new(|| {}));
                 Ok(())
             }));
-            unsafe {
-                let _ = ext.Remove(&cb);
+            let res = unsafe { ext.Remove(&cb) };
+            if res.is_err() {
+                load_shield_extension_with_cb(&webview, &shield_dir, &stamp_path, enabled, &slot, Box::new(|| {}));
             }
         } else {
-            load_shield_extension_on_webview(&webview, &shield_dir, enabled, &slot);
+            load_shield_extension_with_cb(&webview, &shield_dir, &stamp_path, enabled, &slot, Box::new(|| {}));
         }
     }
 
@@ -1065,7 +1084,6 @@ impl WebViewManager {
             *self.active_visible_tab.borrow_mut() = None;
         }
         if let Some(tc) = self.controllers.borrow().get(&tab_id) {
-            let wide = HSTRING::from(url);
             unsafe {
                 if visible {
                     if let Ok(wv19) = tc.webview.cast::<ICoreWebView2_19>() {
@@ -1077,7 +1095,21 @@ impl WebViewManager {
                 }
                 let _ = tc.controller.SetBounds(bounds);
                 let _ = tc.controller.SetIsVisible(visible);
-                let _ = tc.webview.Navigate(&wide);
+            }
+            if !tc.is_private && matches!(*self.ext_sync.borrow(), ExtSyncState::InProgress(_)) {
+                self.pending.borrow_mut().insert(
+                    tab_id,
+                    PendingNav {
+                        url: url.to_string(),
+                        is_private,
+                        bounds,
+                    },
+                );
+            } else {
+                let wide = HSTRING::from(url);
+                unsafe {
+                    let _ = tc.webview.Navigate(&wide);
+                }
             }
             return;
         }
@@ -1398,8 +1430,11 @@ impl WebViewManager {
 
     pub fn load_extension_now(&mut self, path: &str) {
         let key = crate::extensions::normalize_path_key(path);
-        if !self.startup_extensions.iter().any(|p| crate::extensions::normalize_path_key(p) == key) {
-            self.startup_extensions.push(path.to_string());
+        if !self.startup_extensions.iter().any(|e| crate::extensions::normalize_path_key(&e.path) == key) {
+            self.startup_extensions.push(StartupExtension {
+                path: path.to_string(),
+                runtime_id: String::new(),
+            });
         }
         if !self.extensions_enabled {
             return;
@@ -1414,11 +1449,14 @@ impl WebViewManager {
     pub fn set_extension_enabled(&mut self, path: &str, enabled: bool) {
         let key = crate::extensions::normalize_path_key(path);
         if enabled {
-            if !self.startup_extensions.iter().any(|p| crate::extensions::normalize_path_key(p) == key) {
-                self.startup_extensions.push(path.to_string());
+            if !self.startup_extensions.iter().any(|e| crate::extensions::normalize_path_key(&e.path) == key) {
+                self.startup_extensions.push(StartupExtension {
+                    path: path.to_string(),
+                    runtime_id: String::new(),
+                });
             }
         } else {
-            self.startup_extensions.retain(|p| crate::extensions::normalize_path_key(p) != key);
+            self.startup_extensions.retain(|e| crate::extensions::normalize_path_key(&e.path) != key);
         }
         let existing = self.loaded_extensions.borrow().get(&key).cloned();
         if let Some(ext) = existing {
@@ -1433,7 +1471,7 @@ impl WebViewManager {
 
     pub fn remove_extension_live(&mut self, path: &str) {
         let key = crate::extensions::normalize_path_key(path);
-        self.startup_extensions.retain(|p| crate::extensions::normalize_path_key(p) != key);
+        self.startup_extensions.retain(|e| crate::extensions::normalize_path_key(&e.path) != key);
         if let Some(ext) = self.loaded_extensions.borrow_mut().remove(&key) {
             let cb = BrowserExtensionRemoveCompletedHandler::create(Box::new(|_hr| Ok(())));
             unsafe {
@@ -1454,8 +1492,11 @@ impl WebViewManager {
             .find(|c| !c.is_private)
             .map(|c| c.webview.clone());
         let Some(webview) = webview_opt else {
-            if !self.startup_extensions.iter().any(|p| crate::extensions::normalize_path_key(p) == key) {
-                self.startup_extensions.push(path.to_string());
+            if !self.startup_extensions.iter().any(|e| crate::extensions::normalize_path_key(&e.path) == key) {
+                self.startup_extensions.push(StartupExtension {
+                    path: path.to_string(),
+                    runtime_id: String::new(),
+                });
             }
             return;
         };
@@ -1575,13 +1616,14 @@ impl WebViewManager {
         let bg_color = self.bg_color;
         let motion_prefs = Rc::clone(&self.motion_prefs);
         let extensions_enabled = self.extensions_enabled;
-        let extensions_loaded = Rc::clone(&self.extensions_loaded);
+        let ext_sync = Rc::clone(&self.ext_sync);
         let loaded_extensions = Rc::clone(&self.loaded_extensions);
-        let shield_loaded = Rc::clone(&self.shield_loaded);
         let shield_extension = Rc::clone(&self.shield_extension);
         let shield_dir = self.storage.shield_dir();
+        let shield_stamp_path = self.storage.webview_default_dir().join("shield_loaded.stamp");
         let shield_blocker = Rc::clone(&self.blocker);
         let startup_exts = self.startup_extensions.clone();
+        let disabled_ext_ids = self.disabled_extension_ids.clone();
         let initial_url = url.to_string();
 
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
@@ -1614,29 +1656,6 @@ impl WebViewManager {
 
                 let (fs, rm) = *motion_prefs.borrow();
                 apply_motion_cdp(&webview, fs, rm);
-
-                // Pastikan ekstensi & KryonWeb Shield aktif walau belum ada tab web yang dibuka
-                if !*shield_loaded.borrow() {
-                    *shield_loaded.borrow_mut() = true;
-                    load_shield_extension_on_webview(
-                        &webview,
-                        &shield_dir,
-                        shield_blocker.borrow().enabled,
-                        &shield_extension,
-                    );
-                }
-                if extensions_enabled && !*extensions_loaded.borrow() {
-                    *extensions_loaded.borrow_mut() = true;
-                    for ext_path in &startup_exts {
-                        load_extension_on_webview(
-                            &webview,
-                            ext_path,
-                            owner_hwnd,
-                            &events,
-                            &loaded_extensions,
-                        );
-                    }
-                }
 
                 let mut token = 0i64;
                 // Escape inside extension popup closes it cleanly
@@ -1732,14 +1751,36 @@ impl WebViewManager {
                     }
                 }
 
-                if !initial_url.is_empty() {
-                    let wide = HSTRING::from(&initial_url);
-                    unsafe {
-                        let _ = webview.Navigate(&wide);
-                    }
-                }
-
+                let wv_for_sync = webview.clone();
+                let slot_for_nav = Rc::clone(&popup_ctrl_slot);
                 *popup_ctrl_slot.borrow_mut() = Some((controller, webview));
+                let blocker_enabled = shield_blocker.borrow().enabled;
+                ensure_profile_extensions_synced(
+                    &wv_for_sync,
+                    false,
+                    &ext_sync,
+                    &shield_dir,
+                    &shield_stamp_path,
+                    blocker_enabled,
+                    extensions_enabled,
+                    &startup_exts,
+                    &disabled_ext_ids,
+                    owner_hwnd,
+                    &events,
+                    &loaded_extensions,
+                    &shield_extension,
+                    Box::new(move || {
+                        if initial_url.is_empty() {
+                            return;
+                        }
+                        if let Some((_, ref wv)) = *slot_for_nav.borrow() {
+                            let wide = HSTRING::from(&initial_url);
+                            unsafe {
+                                let _ = wv.Navigate(&wide);
+                            }
+                        }
+                    }),
+                );
                 Ok(())
             },
         ));
@@ -1920,11 +1961,11 @@ impl WebViewManager {
         let dl_folder = Rc::clone(&self.download_folder);
         let windows_notifications = Rc::clone(&self.windows_notifications);
         let extensions_enabled = self.extensions_enabled;
-        let extensions_loaded = Rc::clone(&self.extensions_loaded);
+        let ext_sync = Rc::clone(&self.ext_sync);
         let loaded_extensions = Rc::clone(&self.loaded_extensions);
-        let shield_loaded = Rc::clone(&self.shield_loaded);
         let shield_extension = Rc::clone(&self.shield_extension);
         let shield_dir = self.storage.shield_dir();
+        let shield_stamp_path = self.storage.webview_default_dir().join("shield_loaded.stamp");
         let startup_exts = self.startup_extensions.clone();
         let disabled_ext_ids = self.disabled_extension_ids.clone();
         let webapp_scope_url = self.webapp_scope_url.clone();
@@ -1997,41 +2038,6 @@ impl WebViewManager {
                     unsafe { let _ = webview.AddScriptToExecuteOnDocumentCreated(&js_w, &noop); }
                 }
 
-                // Load internal KryonWeb Shield MV3 DNR extension once for normal profile
-                if !is_private && !*shield_loaded.borrow() {
-                    *shield_loaded.borrow_mut() = true;
-                    load_shield_extension_on_webview(
-                        &webview,
-                        &shield_dir,
-                        blocker.borrow().enabled,
-                        &shield_extension,
-                    );
-                }
-
-                // Load enabled browser extensions once for normal profile
-                if !is_private && extensions_enabled && !*extensions_loaded.borrow() {
-                    *extensions_loaded.borrow_mut() = true;
-                    for ext_path in &startup_exts {
-                        load_extension_on_webview(&webview, ext_path, hwnd, &events, &loaded_extensions);
-                    }
-                    reconcile_profile_extensions(
-                        &webview,
-                        blocker.borrow().enabled,
-                        extensions_enabled,
-                        &disabled_ext_ids,
-                        &shield_extension,
-                    );
-                } else if !is_private && !extensions_enabled && !*extensions_loaded.borrow() {
-                    *extensions_loaded.borrow_mut() = true;
-                    reconcile_profile_extensions(
-                        &webview,
-                        blocker.borrow().enabled,
-                        false,
-                        &disabled_ext_ids,
-                        &shield_extension,
-                    );
-                }
-
                 let (fs, rm) = *motion_prefs.borrow();
                 apply_motion_cdp(&webview, fs, rm);
                 apply_preferred_color_scheme(&webview, *preferred_dark.borrow());
@@ -2069,24 +2075,13 @@ impl WebViewManager {
                     sync_cosmetic_doc_script(&webview, &cosmetic_script_id, true);
                 }
 
-                let nav_url = if let Some(latest) = pending.borrow_mut().remove(&tab_id) {
-                    let cur_b = *latest_bounds.borrow();
-                    if (cur_b.right <= cur_b.left || cur_b.bottom <= cur_b.top)
-                        && latest.bounds.right > latest.bounds.left
-                        && latest.bounds.bottom > latest.bounds.top
-                    {
-                        unsafe {
-                            let _ = controller.SetBounds(latest.bounds);
-                        }
-                    }
-                    latest.url
-                } else {
-                    initial_url
-                };
-                let wide_url = HSTRING::from(&nav_url);
-                unsafe {
-                    let _ = webview.Navigate(&wide_url);
-                }
+                let wv_for_sync = webview.clone();
+                let wv_for_nav = webview.clone();
+                let ctrl_for_nav = controller.clone();
+                let controllers_for_nav = Rc::clone(&controllers);
+                let pending_for_nav = Rc::clone(&pending);
+                let bounds_for_nav = Rc::clone(&latest_bounds);
+                let blocker_enabled = blocker.borrow().enabled;
 
                 controllers.borrow_mut().insert(
                     tab_id,
@@ -2096,6 +2091,47 @@ impl WebViewManager {
                         is_private,
                         cosmetic_script_id,
                     },
+                );
+
+                // Gate initial Navigate behind one-time extension reconciliation so
+                // Edge WebView2 never aborts the uncommitted first navigation mid-DNR-indexing.
+                ensure_profile_extensions_synced(
+                    &wv_for_sync,
+                    is_private,
+                    &ext_sync,
+                    &shield_dir,
+                    &shield_stamp_path,
+                    blocker_enabled,
+                    extensions_enabled,
+                    &startup_exts,
+                    &disabled_ext_ids,
+                    hwnd,
+                    &events,
+                    &loaded_extensions,
+                    &shield_extension,
+                    Box::new(move || {
+                        if !controllers_for_nav.borrow().contains_key(&tab_id) {
+                            return;
+                        }
+                        let nav_url = if let Some(latest) = pending_for_nav.borrow_mut().remove(&tab_id) {
+                            let cur_b = *bounds_for_nav.borrow();
+                            if (cur_b.right <= cur_b.left || cur_b.bottom <= cur_b.top)
+                                && latest.bounds.right > latest.bounds.left
+                                && latest.bounds.bottom > latest.bounds.top
+                            {
+                                unsafe {
+                                    let _ = ctrl_for_nav.SetBounds(latest.bounds);
+                                }
+                            }
+                            latest.url
+                        } else {
+                            initial_url
+                        };
+                        let wide_url = HSTRING::from(&nav_url);
+                        unsafe {
+                            let _ = wv_for_nav.Navigate(&wide_url);
+                        }
+                    }),
                 );
 
                 Ok(())
@@ -2133,41 +2169,132 @@ impl WebViewManager {
     }
 }
 
-fn load_shield_extension_on_webview(
-    webview: &ICoreWebView2,
-    shield_dir: &Path,
-    enabled: bool,
-    shield_slot: &Rc<RefCell<Option<ICoreWebView2BrowserExtension>>>,
-) {
+pub fn shield_dir_signature(shield_dir: &Path) -> String {
     if !shield_dir.join("manifest.json").is_file() {
+        return String::new();
+    }
+    let mut parts = vec![crate::extensions::normalize_path_key(&shield_dir.to_string_lossy())];
+    for name in ["manifest.json", "ads.json", "hide.css"] {
+        let p = shield_dir.join(name);
+        match std::fs::metadata(&p) {
+            Ok(meta) => {
+                let len = meta.len();
+                let (secs, nanos) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs(), d.subsec_nanos()))
+                    .unwrap_or((0, 0));
+                parts.push(format!("{name}:{len}:{secs}:{nanos}"));
+            }
+            Err(_) => parts.push(format!("{name}:missing")),
+        }
+    }
+    parts.join("|")
+}
+
+pub fn needs_shield_reinstall(
+    already_installed: bool,
+    current_sig: &str,
+    saved_sig: Option<&str>,
+) -> bool {
+    !already_installed || current_sig.is_empty() || saved_sig != Some(current_sig)
+}
+
+fn read_shield_stamp(stamp_path: &Path) -> Option<String> {
+    std::fs::read_to_string(stamp_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_shield_stamp(stamp_path: &Path, sig: &str) {
+    if sig.is_empty() {
         return;
     }
-    if let Ok(wv13) = webview.cast::<ICoreWebView2_13>() {
-        unsafe {
-            if let Ok(profile) = wv13.Profile() {
-                if let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() {
-                    let folder = HSTRING::from(shield_dir.as_os_str());
-                    let slot = Rc::clone(shield_slot);
-                    let cb = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
-                        move |hr, ext_opt| {
-                            if hr.is_ok() {
-                                if let Some(ext) = ext_opt {
-                                    if !enabled {
-                                        let en_cb = BrowserExtensionEnableCompletedHandler::create(
-                                            Box::new(|_hr| Ok(())),
-                                        );
-                                        let _ = ext.Enable(false, &en_cb);
-                                    }
-                                    *slot.borrow_mut() = Some(ext);
-                                }
-                            }
-                            Ok(())
-                        },
-                    ));
-                    let _ = p7.AddBrowserExtension(&folder, &cb);
+    if let Some(parent) = stamp_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = crate::config::atomic_write(stamp_path, sig.as_bytes());
+}
+
+fn finish_ext_sync(sync_state: &Rc<RefCell<ExtSyncState>>) {
+    let waiters = {
+        let mut st = sync_state.borrow_mut();
+        match std::mem::replace(&mut *st, ExtSyncState::Done) {
+            ExtSyncState::InProgress(w) => w,
+            _ => Vec::new(),
+        }
+    };
+    for waiter in waiters {
+        waiter();
+    }
+}
+
+fn load_shield_extension_with_cb(
+    webview: &ICoreWebView2,
+    shield_dir: &Path,
+    stamp_path: &Path,
+    enabled: bool,
+    shield_slot: &Rc<RefCell<Option<ICoreWebView2BrowserExtension>>>,
+    on_done: Box<dyn FnOnce()>,
+) {
+    if !shield_dir.join("manifest.json").is_file() {
+        on_done();
+        return;
+    }
+    let done = Rc::new(RefCell::new(Some(on_done)));
+    let call_done = |d: &Rc<RefCell<Option<Box<dyn FnOnce()>>>>| {
+        if let Some(f) = d.borrow_mut().take() {
+            f();
+        }
+    };
+    let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
+        call_done(&done);
+        return;
+    };
+    let profile = unsafe { wv13.Profile() };
+    let Ok(profile) = profile else {
+        call_done(&done);
+        return;
+    };
+    let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() else {
+        call_done(&done);
+        return;
+    };
+    let folder = HSTRING::from(shield_dir.as_os_str());
+    let slot = Rc::clone(shield_slot);
+    let sd_owned = shield_dir.to_path_buf();
+    let sp_owned = stamp_path.to_path_buf();
+    let done_cb = Rc::clone(&done);
+    let cb = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext_opt| {
+        if hr.is_ok() {
+            if let Some(ext) = ext_opt {
+                let sig = shield_dir_signature(&sd_owned);
+                write_shield_stamp(&sp_owned, &sig);
+                *slot.borrow_mut() = Some(ext.clone());
+                if !enabled {
+                    let done_en = Rc::clone(&done_cb);
+                    let en_cb = BrowserExtensionEnableCompletedHandler::create(Box::new(move |_hr| {
+                        if let Some(f) = done_en.borrow_mut().take() {
+                            f();
+                        }
+                        Ok(())
+                    }));
+                    let res = unsafe { ext.Enable(false, &en_cb) };
+                    if res.is_ok() {
+                        return Ok(());
+                    }
                 }
             }
         }
+        if let Some(f) = done_cb.borrow_mut().take() {
+            f();
+        }
+        Ok(())
+    }));
+    if unsafe { p7.AddBrowserExtension(&folder, &cb) }.is_err() {
+        call_done(&done);
     }
 }
 
@@ -2178,123 +2305,345 @@ fn load_extension_on_webview(
     events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
     loaded_extensions: &Rc<RefCell<HashMap<String, ICoreWebView2BrowserExtension>>>,
 ) {
+    load_extension_on_webview_with_cb(
+        webview,
+        path,
+        hwnd,
+        events,
+        loaded_extensions,
+        Box::new(|| {}),
+    );
+}
+
+fn load_extension_on_webview_with_cb(
+    webview: &ICoreWebView2,
+    path: &str,
+    hwnd: HWND,
+    events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
+    loaded_extensions: &Rc<RefCell<HashMap<String, ICoreWebView2BrowserExtension>>>,
+    on_done: Box<dyn FnOnce()>,
+) {
     if !Path::new(path).exists() {
+        on_done();
         return;
     }
-    if let Ok(wv13) = webview.cast::<ICoreWebView2_13>() {
-        unsafe {
-            if let Ok(profile) = wv13.Profile() {
-                if let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() {
-                    let folder = HSTRING::from(path);
-                    let path_owned = path.to_string();
-                    let key = crate::extensions::normalize_path_key(path);
-                    let ev_clone = Rc::clone(events);
-                    let map_clone = Rc::clone(loaded_extensions);
-                    let cb = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
-                        move |hr, ext_opt| {
-                            if hr.is_ok() {
-                                if let Some(ext) = ext_opt {
-                                    let mut id_pw = PWSTR::null();
-                                    let runtime_id = if ext.Id(&mut id_pw).is_ok() {
-                                        pwstr_to_string(id_pw)
-                                    } else {
-                                        String::new()
-                                    };
-                                    map_clone.borrow_mut().insert(key.clone(), ext);
-                                    if !runtime_id.is_empty() {
-                                        push_event(
-                                            &ev_clone,
-                                            hwnd,
-                                            WebViewEvent::ExtensionLoaded {
-                                                path: path_owned.clone(),
-                                                runtime_id,
-                                            },
-                                        );
-                                    }
-                                }
-                            } else if let Err(err) = hr {
-                                push_event(
-                                    &ev_clone,
-                                    hwnd,
-                                    WebViewEvent::ExtensionLoadFailed {
-                                        path: path_owned.clone(),
-                                        message: format!("{err}"),
-                                    },
-                                );
-                            }
-                            Ok(())
+    let done = Rc::new(RefCell::new(Some(on_done)));
+    let call_done = |d: &Rc<RefCell<Option<Box<dyn FnOnce()>>>>| {
+        if let Some(f) = d.borrow_mut().take() {
+            f();
+        }
+    };
+    let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
+        call_done(&done);
+        return;
+    };
+    let profile = unsafe { wv13.Profile() };
+    let Ok(profile) = profile else {
+        call_done(&done);
+        return;
+    };
+    let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() else {
+        call_done(&done);
+        return;
+    };
+    let folder = HSTRING::from(path);
+    let path_owned = path.to_string();
+    let key = crate::extensions::normalize_path_key(path);
+    let ev_clone = Rc::clone(events);
+    let map_clone = Rc::clone(loaded_extensions);
+    let done_cb = Rc::clone(&done);
+    let cb = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext_opt| {
+        if hr.is_ok() {
+            if let Some(ext) = ext_opt {
+                let mut id_pw = PWSTR::null();
+                let runtime_id = if unsafe { ext.Id(&mut id_pw) }.is_ok() {
+                    pwstr_to_string(id_pw)
+                } else {
+                    String::new()
+                };
+                map_clone.borrow_mut().insert(key.clone(), ext);
+                if !runtime_id.is_empty() {
+                    push_event(
+                        &ev_clone,
+                        hwnd,
+                        WebViewEvent::ExtensionLoaded {
+                            path: path_owned.clone(),
+                            runtime_id,
                         },
-                    ));
-                    let _ = p7.AddBrowserExtension(&folder, &cb);
+                    );
                 }
             }
+        } else if let Err(err) = hr {
+            push_event(
+                &ev_clone,
+                hwnd,
+                WebViewEvent::ExtensionLoadFailed {
+                    path: path_owned.clone(),
+                    message: format!("{err}"),
+                },
+            );
         }
+        if let Some(f) = done_cb.borrow_mut().take() {
+            f();
+        }
+        Ok(())
+    }));
+    if unsafe { p7.AddBrowserExtension(&folder, &cb) }.is_err() {
+        call_done(&done);
     }
 }
 
-fn reconcile_profile_extensions(
+#[allow(clippy::too_many_arguments)]
+fn ensure_profile_extensions_synced(
     webview: &ICoreWebView2,
+    is_private: bool,
+    ext_sync: &Rc<RefCell<ExtSyncState>>,
+    shield_dir: &Path,
+    shield_stamp_path: &Path,
     blocker_enabled: bool,
     extensions_enabled: bool,
-    disabled_runtime_ids: &[String],
-    shield_slot: &Rc<RefCell<Option<ICoreWebView2BrowserExtension>>>,
+    startup_exts: &[StartupExtension],
+    disabled_ext_ids: &[String],
+    hwnd: HWND,
+    events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
+    loaded_extensions: &Rc<RefCell<HashMap<String, ICoreWebView2BrowserExtension>>>,
+    shield_extension: &Rc<RefCell<Option<ICoreWebView2BrowserExtension>>>,
+    on_ready: Box<dyn FnOnce()>,
 ) {
-    if let Ok(wv13) = webview.cast::<ICoreWebView2_13>() {
-        unsafe {
-            if let Ok(profile) = wv13.Profile() {
-                if let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() {
-                    let slot = Rc::clone(shield_slot);
-                    let disabled_ids = disabled_runtime_ids.to_vec();
-                    let cb = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
-                        move |hr, list_opt| {
-                            if hr.is_err() {
-                                return Ok(());
-                            }
-                            let Some(list) = list_opt else {
-                                return Ok(());
-                            };
-                            let mut count = 0u32;
-                            if list.Count(&mut count).is_err() {
-                                return Ok(());
-                            }
-                            for i in 0..count {
-                                let Ok(ext) = list.GetValueAtIndex(i) else {
-                                    continue;
-                                };
-                                let mut name_pw = PWSTR::null();
-                                let name = if ext.Name(&mut name_pw).is_ok() {
-                                    pwstr_to_string(name_pw)
-                                } else {
-                                    String::new()
-                                };
-                                let mut id_pw = PWSTR::null();
-                                let id = if ext.Id(&mut id_pw).is_ok() {
-                                    pwstr_to_string(id_pw)
-                                } else {
-                                    String::new()
-                                };
-                                if name == "KryonWeb Shield" {
-                                    *slot.borrow_mut() = Some(ext.clone());
-                                    let en_cb = BrowserExtensionEnableCompletedHandler::create(
-                                        Box::new(|_hr| Ok(())),
-                                    );
-                                    let _ = ext.Enable(blocker_enabled, &en_cb);
-                                } else if !extensions_enabled
-                                    || (!id.is_empty() && disabled_ids.iter().any(|d| d == &id))
-                                {
-                                    let en_cb = BrowserExtensionEnableCompletedHandler::create(
-                                        Box::new(|_hr| Ok(())),
-                                    );
-                                    let _ = ext.Enable(false, &en_cb);
-                                }
-                            }
-                            Ok(())
-                        },
-                    ));
-                    let _ = p7.GetBrowserExtensions(&cb);
+    if is_private {
+        on_ready();
+        return;
+    }
+    let run_now = {
+        let mut st = ext_sync.borrow_mut();
+        match &mut *st {
+            ExtSyncState::Done => Some(on_ready),
+            ExtSyncState::InProgress(waiters) => {
+                waiters.push(on_ready);
+                return;
+            }
+            ExtSyncState::NotStarted => {
+                *st = ExtSyncState::InProgress(vec![on_ready]);
+                None
+            }
+        }
+    };
+    if let Some(cb) = run_now {
+        cb();
+        return;
+    }
+
+    let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
+        finish_ext_sync(ext_sync);
+        return;
+    };
+    let profile = unsafe { wv13.Profile() };
+    let Ok(profile) = profile else {
+        finish_ext_sync(ext_sync);
+        return;
+    };
+    let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() else {
+        finish_ext_sync(ext_sync);
+        return;
+    };
+
+    let wv_cb = webview.clone();
+    let sync_cb = Rc::clone(ext_sync);
+    let sd_cb = shield_dir.to_path_buf();
+    let sp_cb = shield_stamp_path.to_path_buf();
+    let startup_cb = startup_exts.to_vec();
+    let disabled_cb = disabled_ext_ids.to_vec();
+    let ev_cb = Rc::clone(events);
+    let loaded_cb = Rc::clone(loaded_extensions);
+    let shield_cb = Rc::clone(shield_extension);
+
+    let cb = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |hr, list_opt| {
+        if hr.is_err() {
+            finish_ext_sync(&sync_cb);
+            return Ok(());
+        }
+        let Some(list) = list_opt else {
+            finish_ext_sync(&sync_cb);
+            return Ok(());
+        };
+        let mut count = 0u32;
+        if unsafe { list.Count(&mut count) }.is_err() {
+            finish_ext_sync(&sync_cb);
+            return Ok(());
+        }
+
+        // Initial sentinel count of 1 keeps waiters paused until every async op finishes.
+        let pending_ops = Rc::new(std::cell::Cell::new(1usize));
+        let complete_one = {
+            let pending_ops = Rc::clone(&pending_ops);
+            let sync_done = Rc::clone(&sync_cb);
+            Rc::new(move || {
+                let cur = pending_ops.get();
+                if cur <= 1 {
+                    pending_ops.set(0);
+                    finish_ext_sync(&sync_done);
+                } else {
+                    pending_ops.set(cur - 1);
+                }
+            })
+        };
+
+        let mut installed_shield: Option<(ICoreWebView2BrowserExtension, bool)> = None;
+        let mut installed_by_id: HashMap<String, (ICoreWebView2BrowserExtension, bool)> =
+            HashMap::new();
+
+        for i in 0..count {
+            let Ok(ext) = (unsafe { list.GetValueAtIndex(i) }) else {
+                continue;
+            };
+            let mut name_pw = PWSTR::null();
+            let name = if unsafe { ext.Name(&mut name_pw) }.is_ok() {
+                pwstr_to_string(name_pw)
+            } else {
+                String::new()
+            };
+            let mut id_pw = PWSTR::null();
+            let id = if unsafe { ext.Id(&mut id_pw) }.is_ok() {
+                pwstr_to_string(id_pw)
+            } else {
+                String::new()
+            };
+            let mut en_bool = windows::core::BOOL(1);
+            let _ = unsafe { ext.IsEnabled(&mut en_bool) };
+            let is_enabled = en_bool.as_bool();
+
+            if name == "KryonWeb Shield" {
+                installed_shield = Some((ext, is_enabled));
+            } else {
+                if !id.is_empty() {
+                    installed_by_id.insert(id.clone(), (ext.clone(), is_enabled));
+                }
+                let should_disable = !extensions_enabled
+                    || (!id.is_empty() && disabled_cb.iter().any(|d| d == &id));
+                if should_disable && is_enabled {
+                    pending_ops.set(pending_ops.get() + 1);
+                    let done_en = Rc::clone(&complete_one);
+                    let en_cb = BrowserExtensionEnableCompletedHandler::create(Box::new(move |_hr| {
+                        done_en();
+                        Ok(())
+                    }));
+                    if unsafe { ext.Enable(false, &en_cb) }.is_err() {
+                        complete_one();
+                    }
                 }
             }
         }
+
+        // KryonWeb Shield: skip AddBrowserExtension when already installed & files unchanged.
+        if sd_cb.join("manifest.json").is_file() {
+            let current_sig = shield_dir_signature(&sd_cb);
+            let saved_sig = read_shield_stamp(&sp_cb);
+            if needs_shield_reinstall(
+                installed_shield.is_some(),
+                &current_sig,
+                saved_sig.as_deref(),
+            ) {
+                pending_ops.set(pending_ops.get() + 1);
+                let done_sh = Rc::clone(&complete_one);
+                if let Some((old_ext, _)) = installed_shield {
+                    let wv_sh = wv_cb.clone();
+                    let sd_sh = sd_cb.clone();
+                    let sp_sh = sp_cb.clone();
+                    let slot_sh = Rc::clone(&shield_cb);
+                    let done_rm = Rc::clone(&done_sh);
+                    let rm_cb = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_hr| {
+                        let done_inner = Rc::clone(&done_rm);
+                        load_shield_extension_with_cb(
+                            &wv_sh,
+                            &sd_sh,
+                            &sp_sh,
+                            blocker_enabled,
+                            &slot_sh,
+                            Box::new(move || done_inner()),
+                        );
+                        Ok(())
+                    }));
+                    if unsafe { old_ext.Remove(&rm_cb) }.is_err() {
+                        load_shield_extension_with_cb(
+                            &wv_cb,
+                            &sd_cb,
+                            &sp_cb,
+                            blocker_enabled,
+                            &shield_cb,
+                            Box::new(move || done_sh()),
+                        );
+                    }
+                } else {
+                    load_shield_extension_with_cb(
+                        &wv_cb,
+                        &sd_cb,
+                        &sp_cb,
+                        blocker_enabled,
+                        &shield_cb,
+                        Box::new(move || done_sh()),
+                    );
+                }
+            } else if let Some((ext, is_enabled)) = installed_shield {
+                *shield_cb.borrow_mut() = Some(ext.clone());
+                if is_enabled != blocker_enabled {
+                    pending_ops.set(pending_ops.get() + 1);
+                    let done_en = Rc::clone(&complete_one);
+                    let en_cb = BrowserExtensionEnableCompletedHandler::create(Box::new(move |_hr| {
+                        done_en();
+                        Ok(())
+                    }));
+                    if unsafe { ext.Enable(blocker_enabled, &en_cb) }.is_err() {
+                        complete_one();
+                    }
+                }
+            }
+        }
+
+        // Enabled startup extensions: skip AddBrowserExtension when runtime_id is already installed.
+        if extensions_enabled {
+            for ext_entry in &startup_cb {
+                if !Path::new(&ext_entry.path).exists() {
+                    continue;
+                }
+                let key = crate::extensions::normalize_path_key(&ext_entry.path);
+                if !ext_entry.runtime_id.is_empty() {
+                    if let Some((existing, is_enabled)) = installed_by_id.get(&ext_entry.runtime_id) {
+                        loaded_cb.borrow_mut().insert(key, existing.clone());
+                        if !*is_enabled {
+                            pending_ops.set(pending_ops.get() + 1);
+                            let done_en = Rc::clone(&complete_one);
+                            let en_cb = BrowserExtensionEnableCompletedHandler::create(Box::new(
+                                move |_hr| {
+                                    done_en();
+                                    Ok(())
+                                },
+                            ));
+                            if unsafe { existing.Enable(true, &en_cb) }.is_err() {
+                                complete_one();
+                            }
+                        }
+                        continue;
+                    }
+                }
+                pending_ops.set(pending_ops.get() + 1);
+                let done_ext = Rc::clone(&complete_one);
+                load_extension_on_webview_with_cb(
+                    &wv_cb,
+                    &ext_entry.path,
+                    hwnd,
+                    &ev_cb,
+                    &loaded_cb,
+                    Box::new(move || done_ext()),
+                );
+            }
+        }
+
+        complete_one();
+        Ok(())
+    }));
+
+    if unsafe { p7.GetBrowserExtensions(&cb) }.is_err() {
+        finish_ext_sync(ext_sync);
     }
 }
 
@@ -3506,5 +3855,45 @@ mod tests {
     fn current_app_memory_returns_positive_private_mb() {
         let mb = current_app_memory_mb();
         assert!(mb.is_finite() && mb > 0.1 && mb < 4096.0, "unexpected app mb: {mb}");
+    }
+
+    #[test]
+    fn shield_reinstall_decision_skips_when_installed_and_signature_matches() {
+        assert!(needs_shield_reinstall(false, "sig", Some("sig")));
+        assert!(needs_shield_reinstall(true, "", Some("")));
+        assert!(needs_shield_reinstall(true, "sig2", Some("sig1")));
+        assert!(needs_shield_reinstall(true, "sig", None));
+        assert!(!needs_shield_reinstall(true, "sig", Some("sig")));
+    }
+
+    #[test]
+    fn shield_dir_signature_detects_missing_and_file_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "kryonweb-shield-sig-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp shield dir");
+
+        assert!(shield_dir_signature(&dir).is_empty());
+
+        std::fs::write(dir.join("manifest.json"), b"{}").expect("write manifest");
+        std::fs::write(dir.join("ads.json"), b"[]").expect("write ads");
+        std::fs::write(dir.join("hide.css"), b"").expect("write hide");
+
+        let sig1 = shield_dir_signature(&dir);
+        assert!(!sig1.is_empty());
+        assert_eq!(sig1, shield_dir_signature(&dir));
+
+        std::fs::write(dir.join("ads.json"), b"[{\"id\":1}]").expect("modify ads");
+        let sig2 = shield_dir_signature(&dir);
+        assert!(!sig2.is_empty());
+        assert_ne!(sig1, sig2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1032,6 +1032,74 @@ impl LayoutRects {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn draw_reload_button(
+    canvas: &Canvas,
+    rc: &RECT,
+    radius: f32,
+    icon_size: f32,
+    stroke: f32,
+    theme: &Theme,
+    idle_color: Rgb,
+    idle_alpha: u8,
+    is_hovered: bool,
+    is_pressed: bool,
+    is_loading: bool,
+    load_phase: f32,
+    reload_kick: f32,
+) {
+    let cx = center_x(rc);
+    let cy = center_y(rc);
+    let x = rc.left as f32;
+    let y = rc.top as f32;
+    let w = rect_w(rc);
+    let h = rect_h(rc);
+
+    if is_pressed {
+        canvas.fill_round_rect(x, y, w, h, radius, theme.accent, 75);
+        canvas.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, radius, 1.2, theme.accent, 215);
+        if is_loading {
+            canvas.icon_close(cx, cy, icon_size * 0.72, stroke * 1.05, theme.accent, 255);
+        } else {
+            canvas.icon_reload_rotated(cx, cy, icon_size * 0.90, stroke * 1.05, theme.accent, 255, -25.0);
+        }
+        return;
+    }
+
+    if reload_kick > 0.001 && (!is_loading || reload_kick > 0.35) {
+        let t = (1.0 - reload_kick).clamp(0.0, 1.0);
+        let angle = crate::brand_ui::ease_out_cubic(t) * 360.0;
+        let fill_alpha = (reload_kick * 68.0).round() as u8;
+        let ring_alpha = (reload_kick * 215.0).round() as u8;
+        canvas.fill_round_rect(x, y, w, h, radius, theme.accent, fill_alpha);
+        canvas.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, radius, 1.2, theme.accent, ring_alpha);
+        canvas.icon_reload_rotated(cx, cy, icon_size, stroke * 1.08, theme.accent, 255, angle);
+        return;
+    }
+
+    if is_loading {
+        if is_hovered {
+            canvas.fill_round_rect(x, y, w, h, radius, theme.tab_hover_bg, 255);
+        } else {
+            canvas.fill_round_rect(x, y, w, h, radius, theme.accent, 28);
+        }
+        let orbit_r = (w.min(h) * 0.40).max(icon_size * 0.62);
+        canvas.stroke_arc(cx, cy, orbit_r, load_phase, 220.0, (stroke * 1.05).max(1.2), theme.accent, 235);
+        canvas.icon_close(cx, cy, icon_size * 0.68, stroke, if is_hovered { theme.text_primary } else { theme.accent }, 255);
+        return;
+    }
+
+    if is_hovered {
+        draw_icon_btn_bg(canvas, rc, radius, true, theme);
+        canvas.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, radius, 1.0, theme.accent, 100);
+        canvas.icon_reload_rotated(cx, cy, icon_size, stroke, theme.text_primary, 255, 28.0);
+        return;
+    }
+
+    canvas.icon_reload(cx, cy, icon_size, stroke, idle_color, idle_alpha);
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn paint_chrome(
     hdc: HDC,
     canvas: &Canvas,
@@ -1049,6 +1117,7 @@ pub fn paint_chrome(
     account: Option<&crate::sync::AccountProfile>,
     account_avatar: Option<&GdiImage>,
     hover: HitTarget,
+    pressed: HitTarget,
     edit_focused: bool,
     is_bookmarked: bool,
     is_maximized: bool,
@@ -1059,6 +1128,7 @@ pub fn paint_chrome(
     load_progress: f32,
     load_fade: f32,
     load_phase: f32,
+    reload_kick: f32,
     drag_visual: Option<&TabDragVisual>,
 ) {
     let s = |v: i32| scale(v, layout.dpi) as f32;
@@ -1091,8 +1161,21 @@ pub fn paint_chrome(
             draw_text_ellipsis(hdc, assets.font_ui_sm, active_tab.display_title(), RECT { left: layout.logo_icon.right + scale(10, layout.dpi), top: 0, right: layout.back.left - scale(12, layout.dpi), bottom: layout.header_bar.bottom }, theme.text_primary);
             draw_icon_btn_bg(canvas, &layout.back, s(6), hover == HitTarget::Back && active_tab.can_go_back, theme);
             canvas.icon_back(center_x(&layout.back), center_y(&layout.back), s(11), stroke, if active_tab.can_go_back { theme.text_primary } else { theme.text_muted }, if active_tab.can_go_back { 255 } else { 90 });
-            draw_icon_btn_bg(canvas, &layout.reload, s(6), hover == HitTarget::Reload, theme);
-            canvas.icon_reload(center_x(&layout.reload), center_y(&layout.reload), s(11), stroke, theme.text_primary, 235);
+            draw_reload_button(
+                canvas,
+                &layout.reload,
+                s(6),
+                s(11),
+                stroke,
+                theme,
+                theme.text_primary,
+                235,
+                hover == HitTarget::Reload,
+                pressed == HitTarget::Reload,
+                active_tab.is_loading,
+                load_phase,
+                reload_kick,
+            );
             draw_icon_btn_bg(canvas, &layout.add_to_taskbar, s(6), hover == HitTarget::OpenInMainBrowser, theme);
             canvas.icon_external(center_x(&layout.add_to_taskbar), center_y(&layout.add_to_taskbar), s(11), stroke, theme.accent, 240);
             canvas.draw_line(layout.sep_right_x as f32 + 0.5, s(9), layout.sep_right_x as f32 + 0.5, layout.header_bar.bottom as f32 - s(9), 1.0, theme.border, 210);
@@ -1189,12 +1272,21 @@ pub fn paint_chrome(
             canvas.icon_star(center_x(&layout.bookmark_star), center_y(&layout.bookmark_star), s(11), stroke, if is_bookmarked { theme.accent_warm } else { theme.text_muted }, 255, is_bookmarked);
         }
         if layout.reload.right > layout.reload.left {
-            draw_icon_btn_bg(canvas, &layout.reload, s(6), hover == HitTarget::Reload, theme);
-            if active_tab.is_loading {
-                canvas.icon_close(center_x(&layout.reload), center_y(&layout.reload), s(9), stroke, theme.accent, 255);
-            } else {
-                canvas.icon_reload(center_x(&layout.reload), center_y(&layout.reload), s(11), stroke, theme.text_muted, 240);
-            }
+            draw_reload_button(
+                canvas,
+                &layout.reload,
+                s(6),
+                s(11),
+                stroke,
+                theme,
+                theme.text_muted,
+                240,
+                hover == HitTarget::Reload,
+                pressed == HitTarget::Reload,
+                active_tab.is_loading,
+                load_phase,
+                reload_kick,
+            );
         }
 
         // Right cluster: [pinned ext...] [🧩] [🔊] [🕘] [⬇] [🔥 X MB] [•••] | [─] [□] [×]
@@ -1900,7 +1992,7 @@ pub fn paint_toast(
 #[allow(dead_code)]
 pub fn tooltip_for_hover(
     layout: &LayoutRects,
-    _tabs: &TabManager,
+    tabs: &TabManager,
     bookmarks: &BookmarkStore,
     extensions: &ExtensionStore,
     account: Option<&crate::sync::AccountProfile>,
@@ -1930,7 +2022,7 @@ pub fn tooltip_for_hover(
         HitTarget::QuickTranslateBtn => (tr(lang, "tt_quick_translate").into(), layout.quick_translate),
         HitTarget::CopyUrlBtn => (tr(lang, "tb_copy_addr").into(), layout.copy_url_btn),
         HitTarget::BookmarkStar => (tr(lang, "tt_bookmark_page").into(), layout.bookmark_star),
-        HitTarget::Reload => (tr(lang, "tt_reload").into(), layout.reload),
+        HitTarget::Reload => (if tabs.active().is_loading { "Stop loading".into() } else { tr(lang, "tt_reload").into() }, layout.reload),
         HitTarget::PinnedExtension(idx) => {
             let (_, prc) = layout.pinned_extensions.iter().find(|(i, _)| *i == idx)?;
             let ext = extensions.items.get(idx)?;
