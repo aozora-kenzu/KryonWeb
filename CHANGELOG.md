@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ## [1.0.2] - 2026-12-30
-MV3 Shield, Tab Groups, Multi-Profile, 12 Languages, Carbon Meter, and Major Size/RAM/Bug Fixes
+MV3 Shield, Tab Groups, Multi-Profile, 12 Languages, and RAM Optimization
 
 ### Added
 - **Tab Groups & Drag-and-Drop:** Reorder tabs and entire color-coded group blocks smoothly with visual drop indicators and improved group-boundary snapping.
