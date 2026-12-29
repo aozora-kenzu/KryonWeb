@@ -6,6 +6,12 @@ pub enum Lang {
     Zh,
     Vi,
     Ru,
+    Ja,
+    Ko,
+    De,
+    Fr,
+    Pt,
+    Ar,
 }
 
 pub const ALL_LANGS: &[Lang] = &[
@@ -15,6 +21,12 @@ pub const ALL_LANGS: &[Lang] = &[
     Lang::Zh,
     Lang::Vi,
     Lang::Ru,
+    Lang::Ja,
+    Lang::Ko,
+    Lang::De,
+    Lang::Fr,
+    Lang::Pt,
+    Lang::Ar,
 ];
 
 impl Lang {
@@ -26,6 +38,12 @@ impl Lang {
             Lang::Zh => "zh",
             Lang::Vi => "vi",
             Lang::Ru => "ru",
+            Lang::Ja => "ja",
+            Lang::Ko => "ko",
+            Lang::De => "de",
+            Lang::Fr => "fr",
+            Lang::Pt => "pt",
+            Lang::Ar => "ar",
         }
     }
 
@@ -37,6 +55,12 @@ impl Lang {
             Lang::Zh => "ZH",
             Lang::Vi => "VI",
             Lang::Ru => "RU",
+            Lang::Ja => "JA",
+            Lang::Ko => "KO",
+            Lang::De => "DE",
+            Lang::Fr => "FR",
+            Lang::Pt => "PT",
+            Lang::Ar => "AR",
         }
     }
 
@@ -49,6 +73,12 @@ impl Lang {
             Lang::Zh => "zh-CN",
             Lang::Vi => "vi-VN",
             Lang::Ru => "ru-RU",
+            Lang::Ja => "ja-JP",
+            Lang::Ko => "ko-KR",
+            Lang::De => "de-DE",
+            Lang::Fr => "fr-FR",
+            Lang::Pt => "pt-BR",
+            Lang::Ar => "ar-SA",
         }
     }
 
@@ -59,6 +89,12 @@ impl Lang {
             "zh" | "zh-cn" => Lang::Zh,
             "vi" | "vi-vn" => Lang::Vi,
             "ru" | "ru-ru" => Lang::Ru,
+            "ja" | "ja-jp" => Lang::Ja,
+            "ko" | "ko-kr" => Lang::Ko,
+            "de" | "de-de" => Lang::De,
+            "fr" | "fr-fr" => Lang::Fr,
+            "pt" | "pt-br" | "pt-pt" => Lang::Pt,
+            "ar" | "ar-sa" => Lang::Ar,
             _ => Lang::En,
         }
     }
@@ -71,6 +107,12 @@ impl Lang {
             Lang::Zh => 3,
             Lang::Vi => 4,
             Lang::Ru => 5,
+            Lang::Ja => 6,
+            Lang::Ko => 7,
+            Lang::De => 8,
+            Lang::Fr => 9,
+            Lang::Pt => 10,
+            Lang::Ar => 11,
         }
     }
 }
@@ -82,6 +124,9 @@ macro_rules! strings {
 
         pub fn tr(lang: Lang, key: &str) -> &'static str {
             let i = lang.index();
+            if i >= 6 {
+                return crate::i18n_extra::tr_extra(i - 6, key);
+            }
             match key {
                 $( $key => [$en, $id, $es, $zh, $vi, $ru][i], )*
                 _ => "",
@@ -638,6 +683,13 @@ strings! {
     "ext_catalog_desc" => ["One-click install directly from Chrome Web Store", "Pasang satu klik langsung dari Chrome Web Store", "Instalación en un clic desde Chrome Web Store", "直接从 Chrome 应用商店一键安装", "Cài đặt một nhấp từ Chrome Web Store", "Установка в один клик из Chrome Web Store"],
     "ext_install_btn" => ["Install", "Pasang", "Instalar", "安装", "Cài đặt", "Установить"],
     "ext_installed_badge" => ["Installed", "Terpasang", "Instalada", "已安装", "Đã cài", "Установлено"],
+
+    // Tahap 4: Carbon Footprint (SWD v4)
+    "carbon_title" => ["Carbon Footprint (SWD v4)", "Jejak Karbon (SWD v4)", "Huella de carbono (SWD v4)", "碳足迹 (SWD v4)", "Dấu chân carbon (SWD v4)", "Углеродный след (SWD v4)"],
+    "carbon_emitted_suffix" => ["CO2e estimated", "estimasi CO2e", "CO2e estimado", "预估 CO2e", "ước tính CO2e", "оценка CO2e"],
+    "carbon_saved_prefix" => ["Shield saved", "Shield menghemat", "Escudo ahorró", "护盾已节省", "Lá chắn tiết kiệm", "Щит сэкономил"],
+    "carbon_pages_word" => ["pages", "halaman", "páginas", "个页面", "trang", "страниц"],
+    "carbon_reset_btn" => ["Reset", "Reset", "Restablecer", "重置", "Đặt lại", "Сбросить"],
 }
 
 #[cfg(test)]
@@ -645,18 +697,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_keys_have_all_six_languages() {
-        assert_eq!(ALL_LANGS.len(), 6);
+    fn all_keys_have_all_twelve_languages() {
+        assert_eq!(ALL_LANGS.len(), 12);
+        let mut missing = Vec::new();
         for key in ALL_KEYS {
             for &lang in ALL_LANGS {
                 let text = tr(lang, key);
-                assert!(
-                    !text.is_empty(),
-                    "missing translation for key='{key}' lang='{}'",
-                    lang.code()
-                );
+                if text.is_empty() {
+                    missing.push(format!("{key}:{}", lang.code()));
+                }
             }
         }
+        assert!(missing.is_empty(), "missing translations: {missing:?}");
     }
 
     #[test]
@@ -710,7 +762,13 @@ mod tests {
             assert!(!lang.webview_locale().is_empty());
         }
         assert_eq!(Lang::Zh.webview_locale(), "zh-CN");
-        assert_eq!(Lang::from_code("ar"), Lang::En);
+        assert_eq!(Lang::Ja.webview_locale(), "ja-JP");
+        assert_eq!(Lang::Ko.webview_locale(), "ko-KR");
+        assert_eq!(Lang::De.webview_locale(), "de-DE");
+        assert_eq!(Lang::Fr.webview_locale(), "fr-FR");
+        assert_eq!(Lang::Pt.webview_locale(), "pt-BR");
+        assert_eq!(Lang::Ar.webview_locale(), "ar-SA");
+        assert_eq!(Lang::from_code("ar"), Lang::Ar);
         assert_eq!(Lang::from_code("unknown"), Lang::En);
     }
 }

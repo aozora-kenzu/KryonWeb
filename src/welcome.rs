@@ -619,16 +619,15 @@ impl WelcomeTour {
             );
         }
 
-        // Pill pilihan bahasa EN / ID / ES / ZH / VI / RU di dalam wadah kapsul gelap
+        // Pill pilihan bahasa 12 bahasa (2 baris x 6) di dalam wadah kapsul gelap
         let (a_lang, dy_lang) = stagger(0.54, 0.44);
         if a_lang > 0.02 {
             let labels: Vec<&str> = ALL_LANGS.iter().map(|l| l.label()).collect();
             let active_idx = ALL_LANGS.iter().position(|&l| l == ctx.lang).unwrap_or(0);
 
-            // Wadah kapsul gelap di belakang barisan pill bahasa (gaya gambar referensi)
-            let pill_y = top_y + s(284) + dy_lang;
+            let pill_y = top_y + s(276) + dy_lang;
             let bar_w = s(296);
-            let bar_h = s(40);
+            let bar_h = s(74);
             canvas.fill_round_rect(
                 (cx - bar_w / 2) as f32,
                 (pill_y - s(6)) as f32,
@@ -649,35 +648,72 @@ impl WelcomeTour {
                 (170.0 * a_lang) as u8,
             );
 
-            let base_hit = self.hits.len();
-            let hovered_lang = self
+            let row1 = &labels[..6.min(labels.len())];
+            let base_hit1 = self.hits.len();
+            let hovered1 = self
                 .hover_idx
                 .or(self.last_hover_idx)
                 .and_then(|idx| {
-                    if idx >= base_hit && idx < base_hit + labels.len() {
-                        Some(idx - base_hit)
+                    if idx >= base_hit1 && idx < base_hit1 + row1.len() {
+                        Some(idx - base_hit1)
                     } else {
                         None
                     }
                 });
-            let lang_hits = draw_lang_pills(
+            let active1 = if active_idx < 6 { active_idx } else { usize::MAX };
+            let hits1 = draw_lang_pills(
                 canvas,
                 hdc,
                 assets,
                 brand_theme,
                 dpi,
-                &labels,
-                active_idx,
-                hovered_lang,
+                row1,
+                active1,
+                hovered1,
                 self.hover_blend,
                 LangPillAlign::Center { cx, y: pill_y },
                 a_lang,
             );
-            for (rc, i) in lang_hits {
+            for (rc, i) in hits1 {
                 self.hits.push(TourHit {
                     rect: rc,
                     action: TourAction::SetLanguage(ALL_LANGS[i].code().to_string()),
                 });
+            }
+
+            if labels.len() > 6 {
+                let row2 = &labels[6..];
+                let base_hit2 = self.hits.len();
+                let hovered2 = self
+                    .hover_idx
+                    .or(self.last_hover_idx)
+                    .and_then(|idx| {
+                        if idx >= base_hit2 && idx < base_hit2 + row2.len() {
+                            Some(idx - base_hit2)
+                        } else {
+                            None
+                        }
+                    });
+                let active2 = if active_idx >= 6 { active_idx - 6 } else { usize::MAX };
+                let hits2 = draw_lang_pills(
+                    canvas,
+                    hdc,
+                    assets,
+                    brand_theme,
+                    dpi,
+                    row2,
+                    active2,
+                    hovered2,
+                    self.hover_blend,
+                    LangPillAlign::Center { cx, y: pill_y + s(34) },
+                    a_lang,
+                );
+                for (rc, i) in hits2 {
+                    self.hits.push(TourHit {
+                        rect: rc,
+                        action: TourAction::SetLanguage(ALL_LANGS[i + 6].code().to_string()),
+                    });
+                }
             }
         }
 
@@ -687,7 +723,7 @@ impl WelcomeTour {
             let start_lbl = tr(ctx.lang, "tour_start");
             let btn_w = (measure_text_width(hdc, assets.font_ui_bold, start_lbl) + s(76)).max(s(196));
             let btn_h = s(44);
-            let btn_rc = rect_xywh(cx - btn_w / 2, top_y + s(344) + dy_btn, btn_w, btn_h);
+            let btn_rc = rect_xywh(cx - btn_w / 2, top_y + s(364) + dy_btn, btn_w, btn_h);
             let start_idx = self.hits.len();
             draw_pill_button(
                 canvas,
@@ -708,7 +744,7 @@ impl WelcomeTour {
 
             let skip_lbl = tr(ctx.lang, "tour_skip");
             let skip_w = (measure_text_width(hdc, assets.font_ui_sm, skip_lbl) + s(36)).max(s(92));
-            let skip_rc = rect_xywh(cx - skip_w / 2, top_y + s(400) + dy_btn, skip_w, s(30));
+            let skip_rc = rect_xywh(cx - skip_w / 2, top_y + s(418) + dy_btn, skip_w, s(30));
             let skip_idx = self.hits.len();
             draw_text_link(
                 canvas,

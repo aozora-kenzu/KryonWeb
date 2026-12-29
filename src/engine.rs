@@ -61,6 +61,7 @@ pub enum ScriptTag {
     Autofill,
     MediaAction,
     MediaScan,
+    CarbonMeasure,
 }
 
 #[derive(Debug, Clone)]
@@ -1855,6 +1856,25 @@ fn attach_handlers(
                                 let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
                                 let _ = wv.ExecuteScript(&js_w, &noop);
                             }
+                        }
+                        if nav_ok && !page_url.is_empty() && !crate::config::is_internal_url(&page_url) {
+                            let ev_carbon = Rc::clone(&events);
+                            let js_c = HSTRING::from(crate::carbon::MEASURE_TRANSFER_JS);
+                            let cb_c = ExecuteScriptCompletedHandler::create(Box::new(move |hr, result| {
+                                if hr.is_ok() {
+                                    push_event(
+                                        &ev_carbon,
+                                        hwnd,
+                                        WebViewEvent::ScriptResult {
+                                            tab_id,
+                                            tag: ScriptTag::CarbonMeasure,
+                                            json_result: result,
+                                        },
+                                    );
+                                }
+                                Ok(())
+                            }));
+                            let _ = wv.ExecuteScript(&js_c, &cb_c);
                         }
                     }
                     let mut b = windows::core::BOOL(0);

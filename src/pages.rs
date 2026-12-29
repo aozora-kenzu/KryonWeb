@@ -112,6 +112,7 @@ pub enum PageAction {
     ToggleHardwareAccel,
     ToggleForceSmoothAnimations,
     ToggleReducedMotion,
+    ResetCarbonStats,
     RebindShortcut(String),
     ResetShortcuts,
     GoogleSignIn,
@@ -170,6 +171,7 @@ pub struct SettingsRuntime<'a> {
     pub capturing_shortcut: Option<&'a str>,
     pub active_profile_id: &'a str,
     pub profiles: &'a [crate::profiles::BrowserProfile],
+    pub carbon: &'a crate::carbon::CarbonStats,
 }
 
 #[derive(Debug, Clone)]
@@ -593,15 +595,47 @@ pub fn paint_settings_page(
 
     match section {
         SettingsSection::General => {
-            // Language segmented pill
-            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "language"), RECT { left, top: y + s(8), right: left + s(240), bottom: y + s(30) }, theme.text_primary);
-            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "lang_desc"), RECT { left, top: y + s(30), right: left + s(310), bottom: y + s(48) }, theme.text_muted);
+            // Language 6x2 pill grid (12 languages)
+            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "language"), RECT { left, top: y + s(6), right, bottom: y + s(28) }, theme.text_primary);
+            draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "lang_desc"), RECT { left, top: y + s(28), right, bottom: y + s(46) }, theme.text_muted);
+            y += s(52);
             let cur_lang = config.language.as_str();
-            let lang_opts: Vec<(&str, bool, PageAction)> = ALL_LANGS.iter().map(|&l| {
-                (l.label(), cur_lang.eq_ignore_ascii_case(l.code()), PageAction::SetLanguage(l.code().to_string()))
-            }).collect();
-            draw_segmented(canvas, hdc, &mut hits, y + s(12), right, &lang_opts);
-            y += s(62); divider(y); y += s(10);
+            let lg_gap = s(6);
+            let lg_cols = 6i32;
+            let lg_w = (max_w - lg_gap * (lg_cols - 1)) / lg_cols;
+            let lg_h = s(30);
+            for (idx, &l) in ALL_LANGS.iter().enumerate() {
+                let col = (idx as i32) % lg_cols;
+                let row = (idx as i32) / lg_cols;
+                let bx = left + col * (lg_w + lg_gap);
+                let by = y + row * (lg_h + lg_gap);
+                let rc = RECT { left: bx, top: by, right: bx + lg_w, bottom: by + lg_h };
+                let active = cur_lang.eq_ignore_ascii_case(l.code());
+                let hov = hover_idx == Some(hits.len());
+                canvas.fill_round_rect(
+                    bx as f32,
+                    by as f32,
+                    lg_w as f32,
+                    lg_h as f32,
+                    sf(8),
+                    if active { theme.tab_active_bg } else if hov { theme.card_hover_bg } else { theme.card_bg },
+                    255,
+                );
+                canvas.stroke_round_rect(
+                    bx as f32 + 0.5,
+                    by as f32 + 0.5,
+                    lg_w as f32 - 1.0,
+                    lg_h as f32 - 1.0,
+                    sf(8),
+                    if active { 1.3 } else { 1.0 },
+                    if active || hov { theme.accent } else { theme.border },
+                    if active { 220 } else { 195 },
+                );
+                draw_text_centered(hdc, assets.font_badge, l.label(), rc, if active { theme.text_primary } else { theme.text_muted });
+                push_hit(&mut hits, rc, PageAction::SetLanguage(l.code().to_string()));
+            }
+            let lg_rows = (ALL_LANGS.len() as i32 + lg_cols - 1) / lg_cols;
+            y += lg_rows * (lg_h + lg_gap) + s(8); divider(y); y += s(10);
 
             let show_unregister = runtime.is_browser_registered;
             let is_default = runtime.is_browser_registered && runtime.is_default_browser;
@@ -1066,6 +1100,43 @@ pub fn paint_settings_page(
             y += s(60); divider(y); y += s(6);
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "hw_accel"), tr(lang, "hw_accel_desc"), config.hardware_acceleration, PageAction::ToggleHardwareAccel);
             y += s(68);
+
+            // Carbon Footprint Meter Card (SWD v4)
+            let card_h = s(98);
+            let grade = runtime.carbon.eco_grade();
+            let grade_col = match grade {
+                "A+" | "A" => Rgb::new(0x10, 0xB9, 0x81),
+                "B" => Rgb::new(0x84, 0xCC, 0x16),
+                "C" => Rgb::new(0xF5, 0x9E, 0x0B),
+                _ => Rgb::new(0xF4, 0x3F, 0x5E),
+            };
+            canvas.fill_round_rect(left as f32, y as f32, max_w as f32, card_h as f32, sf(12), theme.card_bg, 255);
+            canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, max_w as f32 - 1.0, card_h as f32 - 1.0, sf(12), 1.0, theme.border, 220);
+
+            let badge_rc = RECT { left: left + s(18), top: y + s(21), right: left + s(74), bottom: y + s(77) };
+            canvas.fill_round_rect(badge_rc.left as f32, badge_rc.top as f32, rect_w(&badge_rc), rect_h(&badge_rc), sf(12), grade_col, 42);
+            canvas.stroke_round_rect(badge_rc.left as f32 + 0.5, badge_rc.top as f32 + 0.5, rect_w(&badge_rc) - 1.0, rect_h(&badge_rc) - 1.0, sf(12), 1.3, grade_col, 200);
+            draw_text_centered(hdc, assets.font_title, grade, badge_rc, grade_col);
+
+            let mb_tx = runtime.carbon.total_bytes_transferred as f64 / (1024.0 * 1024.0);
+            let emitted_line = format!(
+                "{} {}  ·  {mb_tx:.1} MB  ·  {} {}",
+                crate::carbon::CarbonStats::format_grams(runtime.carbon.emitted_grams()),
+                tr(lang, "carbon_emitted_suffix"),
+                runtime.carbon.pages_measured,
+                tr(lang, "carbon_pages_word")
+            );
+            let saved_line = format!(
+                "{} {} ({} blocked)",
+                tr(lang, "carbon_saved_prefix"),
+                crate::carbon::CarbonStats::format_grams(runtime.carbon.saved_grams()),
+                runtime.carbon.blocked_requests
+            );
+            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "carbon_title"), RECT { left: left + s(92), top: y + s(14), right: right - s(112), bottom: y + s(36) }, theme.text_primary);
+            draw_text_ellipsis(hdc, assets.font_ui_sm, &emitted_line, RECT { left: left + s(92), top: y + s(40), right: right - s(112), bottom: y + s(60) }, theme.text_muted);
+            draw_text_ellipsis(hdc, assets.font_badge, &saved_line, RECT { left: left + s(92), top: y + s(62), right: right - s(112), bottom: y + s(82) }, Rgb::new(0x10, 0xB9, 0x81));
+            draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(98), top: y + s(33), right: right - s(16), bottom: y + s(65) }, tr(lang, "carbon_reset_btn"), PageAction::ResetCarbonStats);
+            y += card_h + s(12);
         }
         SettingsSection::Shortcuts => {
             let smap = crate::shortcuts::ShortcutMap::from_overrides(&config.custom_shortcuts);

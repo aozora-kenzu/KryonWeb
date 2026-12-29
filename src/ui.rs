@@ -1767,6 +1767,8 @@ pub fn paint_start_page(
         let mon = tr(lang, mon_key);
         let date_str = match lang {
             Lang::Zh => format!("{}年{}{}日 {dow}", lt.wYear, mon, lt.wDay),
+            Lang::Ja => format!("{}年{}{}日 ({dow})", lt.wYear, mon, lt.wDay),
+            Lang::Ko => format!("{}년 {} {}일 {dow}", lt.wYear, mon, lt.wDay),
             Lang::En => format!("{dow}, {mon} {}, {}", lt.wDay, lt.wYear),
             _ => format!("{dow}, {} {mon} {}", lt.wDay, lt.wYear),
         };

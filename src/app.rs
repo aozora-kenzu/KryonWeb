@@ -186,6 +186,7 @@ pub struct App {
     bm_folder_anchor_rc: Option<RECT>,
     history: HistoryStore,
     downloads: DownloadStore,
+    carbon: crate::carbon::CarbonStats,
     passwords: PasswordVault,
     notes: NoteStore,
     extensions: ExtensionStore,
@@ -328,6 +329,7 @@ impl App {
         let profiles = crate::profiles::ProfileStore::load(&storage.base_root);
         let history = HistoryStore::load(&storage.history_path());
         let downloads = DownloadStore::load(&storage.downloads_path());
+        let carbon = crate::carbon::CarbonStats::load(&storage.carbon_path());
         let passwords = PasswordVault::load(&storage.vault_path());
         let notes = NoteStore::load(&storage.notes_path());
         let mut extensions = ExtensionStore::load(&storage.extensions_manifest_path());
@@ -564,6 +566,7 @@ impl App {
             bm_folder_anchor_rc: None,
             history,
             downloads,
+            carbon,
             passwords,
             notes,
             extensions,
@@ -2708,6 +2711,11 @@ impl App {
                 let _ = self.config.save(&self.storage);
                 self.show_toast(if self.config.reduced_motion { tr(self.lang, "toast_reduced_on") } else { tr(self.lang, "toast_reduced_off") }, ToastKind::Info);
             }
+            PageAction::ResetCarbonStats => {
+                self.carbon.reset();
+                let _ = self.carbon.save(&self.storage.carbon_path());
+                self.show_toast("Carbon footprint stats reset.", ToastKind::Info);
+            }
             PageAction::RebindShortcut(id) => {
                 if self.capturing_shortcut.as_deref() == Some(id.as_str()) {
                     self.capturing_shortcut = None;
@@ -3590,7 +3598,7 @@ impl App {
                     }
                 }
                 WebViewEvent::NewTabRequested { url, is_private } => self.open_new_tab(&url, is_private),
-                WebViewEvent::AdBlocked { tab_id } => { self.total_blocked_session += 1; if let Some(t) = self.tabs.by_id_mut(tab_id) { t.blocked_count = t.blocked_count.saturating_add(1); } need_paint = true; }
+                WebViewEvent::AdBlocked { tab_id } => { self.total_blocked_session += 1; self.carbon.record_blocked_request(); if let Some(t) = self.tabs.by_id_mut(tab_id) { t.blocked_count = t.blocked_count.saturating_add(1); } need_paint = true; }
                 WebViewEvent::MediaDetected { tab_id, item } => {
                     self.record_tab_media(tab_id, item);
                     if self.panel_open && self.panel_tab == PanelTab::Media && tab_id == self.tabs.active().id {
@@ -3717,6 +3725,14 @@ impl App {
                 }
                 let total = self.tab_media.get(&tab_id).map(|v| v.len()).unwrap_or(0);
                 self.media_status = format!("Scan complete: {total} media item(s) ({added} new).");
+            }
+            ScriptTag::CarbonMeasure => {
+                let raw = json_result.trim().trim_matches('"');
+                let bytes = raw
+                    .parse::<u64>()
+                    .or_else(|_| raw.parse::<f64>().map(|v| v.max(0.0).round() as u64))
+                    .unwrap_or(0);
+                self.carbon.record_page_transfer(bytes);
             }
             ScriptTag::Autofill => { if json_result == "true" { self.show_notice(tr(self.lang, "toast_autofill_ok")); } }
             ScriptTag::TranslateApply | ScriptTag::TranslateRestore => {}
@@ -4475,6 +4491,7 @@ impl App {
                                     capturing_shortcut: self.capturing_shortcut.as_deref(),
                                     active_profile_id: &self.storage.profile_id,
                                     profiles: &self.profiles.profiles,
+                                    carbon: &self.carbon,
                                 };
                                 let (hits, max_s) = paint_settings_page(
                                     buf.hdc(), &canvas, &self.assets, self.layout.content, eff_dpi, &self.theme, self.lang, &self.config,
@@ -5349,6 +5366,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_KILLFOCUS => { app.invalidate(); LRESULT(0) }
         WM_CLOSE => { app.hide_overlays(); app.hide_toast_window(); app.close_extension_popup(); app.save_state_on_close(); let _ = DestroyWindow(hwnd); LRESULT(0) }
         WM_DESTROY => {
+            let _ = app.carbon.save(&app.storage.carbon_path());
             clear_window_app_properties(hwnd);
             PostQuitMessage(0);
             LRESULT(0)

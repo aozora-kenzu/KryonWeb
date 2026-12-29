@@ -230,6 +230,7 @@ impl Storage {
     pub fn updates_dir(&self) -> PathBuf { self.root.join("updates") }
     pub fn extensions_dir(&self) -> PathBuf { self.root.join("extensions") }
     pub fn extensions_manifest_path(&self) -> PathBuf { self.root.join("extensions.json") }
+    pub fn carbon_path(&self) -> PathBuf { self.root.join("carbon.json") }
     #[allow(dead_code)]
     pub fn profiles_path(&self) -> PathBuf { self.base_root.join("profiles.json") }
     pub fn favicons_dir(&self) -> PathBuf { self.root.join("favicons") }

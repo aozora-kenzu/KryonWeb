@@ -643,16 +643,21 @@ pub fn paint_side_panel(
             draw_toggle(canvas, hdc, &mut hits, y, tr(lang, "extensions_enabled"), config.extensions_enabled, PanelAction::ToggleExtensionsEnabled);
             y += s(44);
 
-            // Language (7 pill buttons)
+            // Language (6x2 pill grid — 12 languages)
             section_label(hdc, "LANGUAGE", y);
             y += s(20);
             let lg = s(4);
-            let lw = (body_w - lg * (ALL_LANGS.len() as i32 - 1)) / ALL_LANGS.len() as i32;
+            let l_cols = 6i32;
+            let lw = (body_w - lg * (l_cols - 1)) / l_cols;
             for (i, &l) in ALL_LANGS.iter().enumerate() {
-                let bx = left + i as i32 * (lw + lg);
-                draw_pill(canvas, hdc, &mut hits, RECT { left: bx, top: y, right: bx + lw, bottom: y + s(26) }, l.label(), l == lang, PanelAction::SetLanguage(l.code().to_string()));
+                let r = (i as i32) / l_cols;
+                let c = (i as i32) % l_cols;
+                let bx = left + c * (lw + lg);
+                let by = y + r * (s(26) + lg);
+                draw_pill(canvas, hdc, &mut hits, RECT { left: bx, top: by, right: bx + lw, bottom: by + s(26) }, l.label(), l == lang, PanelAction::SetLanguage(l.code().to_string()));
             }
-            y += s(38);
+            let l_rows = (ALL_LANGS.len() as i32 + l_cols - 1) / l_cols;
+            y += l_rows * (s(26) + lg) + s(8);
 
             // Search Engine (2x2 grid — full names, zero truncation!)
             section_label(hdc, "SEARCH ENGINE", y);
