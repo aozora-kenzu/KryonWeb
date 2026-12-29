@@ -35,6 +35,7 @@ use webview2_com::{
     NewWindowRequestedEventHandler, ProfileAddBrowserExtensionCompletedHandler,
     SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+    ZoomFactorChangedEventHandler,
 };
 use windows::core::{w, Interface, HSTRING, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -91,6 +92,10 @@ pub enum WebViewEvent {
         can_go_back: bool,
         can_go_forward: bool,
     },
+    ZoomFactorChanged {
+        tab_id: u64,
+        zoom_pct: u32,
+    },
     NewTabRequested {
         url: String,
         is_private: bool,
@@ -120,6 +125,10 @@ pub enum WebViewEvent {
     ExtensionLoaded {
         path: String,
         runtime_id: String,
+    },
+    ExtensionLoadFailed {
+        path: String,
+        message: String,
     },
     FaviconUpdated {
         tab_id: u64,
@@ -298,6 +307,7 @@ pub struct WebViewManager {
     creating: Rc<RefCell<HashMap<u64, bool>>>,
     active_visible_tab: Rc<RefCell<Option<u64>>>,
     latest_bounds: Rc<RefCell<RECT>>,
+    webapp_scope_url: Option<String>,
     bg_color: COREWEBVIEW2_COLOR,
 }
 
@@ -336,6 +346,7 @@ impl WebViewManager {
             creating: Rc::new(RefCell::new(HashMap::new())),
             active_visible_tab: Rc::new(RefCell::new(None)),
             latest_bounds: Rc::new(RefCell::new(RECT::default())),
+            webapp_scope_url: None,
             bg_color: COREWEBVIEW2_COLOR {
                 A: 255,
                 R: 0x0B,
@@ -343,6 +354,10 @@ impl WebViewManager {
                 B: 0x14,
             },
         }
+    }
+
+    pub fn set_webapp_scope_url(&mut self, url: Option<String>) {
+        self.webapp_scope_url = url;
     }
 
     pub fn set_adblock_enabled(&self, enabled: bool) {
@@ -1240,6 +1255,7 @@ impl WebViewManager {
         let extensions_loaded = Rc::clone(&self.extensions_loaded);
         let loaded_extensions = Rc::clone(&self.loaded_extensions);
         let startup_exts = self.startup_extensions.clone();
+        let webapp_scope_url = self.webapp_scope_url.clone();
 
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |hr, ctrl_opt| {
@@ -1347,6 +1363,7 @@ impl WebViewManager {
                     &next_download_id,
                     &dl_folder,
                     &motion_prefs,
+                    webapp_scope_url.clone(),
                     &events,
                 );
 
@@ -1440,6 +1457,15 @@ fn load_extension_on_webview(
                                         );
                                     }
                                 }
+                            } else if let Err(err) = hr {
+                                push_event(
+                                    &ev_clone,
+                                    hwnd,
+                                    WebViewEvent::ExtensionLoadFailed {
+                                        path: path_owned.clone(),
+                                        message: format!("{err}"),
+                                    },
+                                );
                             }
                             Ok(())
                         },
@@ -1464,6 +1490,7 @@ fn attach_handlers(
     next_download_id: &Rc<RefCell<u64>>,
     download_folder: &str,
     motion_prefs: &Rc<RefCell<(bool, bool)>>,
+    webapp_scope_url: Option<String>,
     events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
 ) {
     let mut token = 0i64;
@@ -1477,6 +1504,20 @@ fn attach_handlers(
             unsafe {
                 if args.Uri(&mut uri).is_ok() {
                     let url = pwstr_to_string(uri);
+                    if let Some(ref scope_url) = webapp_scope_url {
+                        if !crate::webapp::is_url_in_webapp_scope(&url, scope_url) {
+                            let _ = args.SetCancel(true);
+                            push_event(
+                                &events,
+                                hwnd,
+                                WebViewEvent::NewTabRequested {
+                                    url,
+                                    is_private: false,
+                                },
+                            );
+                            return Ok(());
+                        }
+                    }
                     push_event(&events, hwnd, WebViewEvent::NavigationStarting { tab_id, url });
                 }
             }
@@ -1608,6 +1649,33 @@ fn attach_handlers(
         }));
         unsafe {
             let _ = webview.add_HistoryChanged(&h, &mut token);
+        }
+    }
+
+    // ZoomFactorChanged (Ctrl+Scroll, pinch zoom, keyboard zoom, SetZoomFactor)
+    {
+        let events = Rc::clone(events);
+        let h = ZoomFactorChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(ctrl) = sender {
+                unsafe {
+                    let mut factor = 1.0f64;
+                    if ctrl.ZoomFactor(&mut factor).is_ok() {
+                        let pct = (factor * 100.0).round().clamp(25.0, 500.0) as u32;
+                        push_event(
+                            &events,
+                            hwnd,
+                            WebViewEvent::ZoomFactorChanged {
+                                tab_id,
+                                zoom_pct: pct,
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = controller.add_ZoomFactorChanged(&h, &mut token);
         }
     }
 

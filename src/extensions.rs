@@ -3,6 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+pub const BUILTIN_BOTSEC_ID: &str = "botsec-password-manager";
+pub const BUILTIN_BOTSEC_VERSION: &str = "2.0.0";
+const BUILTIN_BOTSEC_ZIP: &[u8] =
+    include_bytes!("../assets/extensions/botsec-password-manager.zip");
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InstalledExtension {
     pub id: String,
@@ -23,6 +28,8 @@ pub struct InstalledExtension {
     pub runtime_id: String,
     #[serde(default)]
     pub is_unpacked: bool,
+    #[serde(default)]
+    pub builtin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +74,9 @@ impl ExtensionStore {
             if ext.runtime_id.is_empty() && !existing.runtime_id.is_empty() {
                 ext.runtime_id = existing.runtime_id.clone();
             }
+            if existing.builtin {
+                ext.builtin = true;
+            }
             *existing = ext;
         } else {
             self.items.push(ext);
@@ -108,10 +118,114 @@ impl ExtensionStore {
     }
 
     pub fn remove(&mut self, index: usize) -> Option<InstalledExtension> {
-        if index < self.items.len() {
+        if index < self.items.len() && !self.items[index].builtin {
             Some(self.items.remove(index))
         } else {
             None
+        }
+    }
+
+    /// Ensures embedded built-in extensions (e.g. BotSec Password Manager) are extracted
+    /// under `extensions_dir` and registered as non-removable entries (pinned & enabled by default).
+    /// Returns `true` if `extensions.json` should be saved.
+    pub fn ensure_builtin_extensions(&mut self, extensions_dir: &Path) -> bool {
+        let dest_dir = extensions_dir.join(BUILTIN_BOTSEC_ID);
+        let dest_str = dest_dir.to_string_lossy().to_string();
+        let dest_norm = normalize_path_key(&dest_str);
+
+        let existing_idx = self.items.iter().position(|e| {
+            e.id.eq_ignore_ascii_case(BUILTIN_BOTSEC_ID)
+                || e.name.eq_ignore_ascii_case("BotSec Password Manager")
+        });
+
+        let needs_extract = match existing_idx {
+            None => !dest_dir.join("manifest.json").is_file(),
+            Some(idx) => {
+                let existing = &self.items[idx];
+                !dest_dir.join("manifest.json").is_file()
+                    || existing.version != BUILTIN_BOTSEC_VERSION
+                    || normalize_path_key(&existing.path) != dest_norm
+            }
+        };
+
+        let mut extracted = false;
+        if needs_extract {
+            if dest_dir.exists() {
+                let _ = fs::remove_dir_all(&dest_dir);
+            }
+            if extract_zip_to_dir(BUILTIN_BOTSEC_ZIP, &dest_dir).is_err() {
+                return false;
+            }
+            extracted = true;
+        }
+
+        let meta = read_extension_manifest_full(&dest_dir, BUILTIN_BOTSEC_ID);
+        if let Some(idx) = existing_idx {
+            let ext = &mut self.items[idx];
+            let same_path = normalize_path_key(&ext.path) == dest_norm;
+            let mut changed = extracted;
+            if ext.id != BUILTIN_BOTSEC_ID {
+                ext.id = BUILTIN_BOTSEC_ID.to_string();
+                changed = true;
+            }
+            if ext.name != meta.name {
+                ext.name = meta.name;
+                changed = true;
+            }
+            if ext.version != meta.version {
+                ext.version = meta.version;
+                changed = true;
+            }
+            if ext.description != meta.description {
+                ext.description = meta.description;
+                changed = true;
+            }
+            if ext.icon_path != meta.icon_path {
+                ext.icon_path = meta.icon_path;
+                changed = true;
+            }
+            if ext.popup_page != meta.popup_page {
+                ext.popup_page = meta.popup_page;
+                changed = true;
+            }
+            if ext.options_page != meta.options_page {
+                ext.options_page = meta.options_page;
+                changed = true;
+            }
+            if !same_path {
+                ext.path = dest_str;
+                ext.runtime_id.clear();
+                changed = true;
+            }
+            if ext.is_unpacked {
+                ext.is_unpacked = false;
+                changed = true;
+            }
+            if !ext.builtin {
+                ext.builtin = true;
+                changed = true;
+            }
+            changed
+        } else {
+            self.items.insert(
+                0,
+                InstalledExtension {
+                    id: BUILTIN_BOTSEC_ID.to_string(),
+                    name: meta.name,
+                    version: meta.version,
+                    description: meta.description,
+                    path: dest_str,
+                    enabled: true,
+                    pinned: true,
+                    icon_path: meta.icon_path,
+                    popup_page: meta.popup_page,
+                    options_page: meta.options_page,
+                    runtime_id: String::new(),
+                    is_unpacked: false,
+                    builtin: true,
+                },
+            );
+            true
         }
     }
 }
@@ -196,11 +310,25 @@ pub fn strip_crx3_header(data: &[u8]) -> Result<&[u8], String> {
     Ok(&data[zip_start..])
 }
 
-const MAX_ZIP_ENTRIES: usize = 2_000;
-const MAX_ZIP_FILE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ZIP_TOTAL_BYTES: usize = 100 * 1024 * 1024;
-const MAX_ZIP_RATIO: usize = 100;
+const MAX_ZIP_ENTRIES: usize = 10_000;
+const MAX_ZIP_FILE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ZIP_RATIO: usize = 250;
 const ZIP_RATIO_CHECK_THRESHOLD: usize = 1024 * 1024;
+
+fn win_long_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s.len() >= 240 && !s.starts_with(r"\\?\") {
+        let normalized = s.replace('/', "\\");
+        if normalized.starts_with(r"\\") {
+            return PathBuf::from(format!(r"\\?\UNC\{}", normalized.trim_start_matches('\\')));
+        }
+        if normalized.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(format!(r"\\?\{normalized}"));
+        }
+    }
+    path.to_path_buf()
+}
 
 /// Pure-Rust ZIP extractor supporting Store (0) and Deflate (8), blocking path traversal and zip bombs.
 pub fn extract_zip_to_dir(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
@@ -284,8 +412,16 @@ pub fn extract_zip_to_dir(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
             }
         }
 
+        // Skip Chromium CRX verification metadata folder (_metadata/) because WebView2
+        // rejects unpacked extensions containing reserved underscore-prefixed folders.
+        let first_seg = normalized.split('/').next().unwrap_or("");
+        if first_seg.eq_ignore_ascii_case("_metadata") {
+            continue;
+        }
+
         if normalized.ends_with('/') {
-            fs::create_dir_all(dest.join(rel)).map_err(|e| e.to_string())?;
+            let dir_path = win_long_path(&dest.join(rel));
+            fs::create_dir_all(&dir_path).map_err(|e| e.to_string())?;
             continue;
         }
 
@@ -314,7 +450,12 @@ pub fn extract_zip_to_dir(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
                 compressed.to_vec()
             }
             8 => miniz_oxide::inflate::decompress_to_vec_with_limit(compressed, max_entry_out)
-                .map_err(|e| format!("Deflate error or size limit exceeded in {raw_name}: {e:?}"))?,
+                .map_err(|e| {
+                    format!(
+                        "Deflate error or size limit exceeded in {raw_name}: {:?}",
+                        e.status
+                    )
+                })?,
             other => return Err(format!("Unsupported ZIP compression method {other}")),
         };
 
@@ -336,7 +477,7 @@ pub fn extract_zip_to_dir(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
             ));
         }
 
-        let out_path = dest.join(rel);
+        let out_path = win_long_path(&dest.join(rel));
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -446,6 +587,7 @@ fn install_crx_bytes(
             String::new()
         },
         is_unpacked: false,
+        builtin: false,
     })
 }
 
@@ -705,10 +847,10 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("kryonweb_zip_limit_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
 
-        // Build minimal EOCD claiming 2500 entries (> MAX_ZIP_ENTRIES)
+        // Build minimal EOCD claiming 12000 entries (> MAX_ZIP_ENTRIES)
         let mut bad_count = vec![0u8; 22];
         bad_count[0..4].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
-        bad_count[10..12].copy_from_slice(&(2500u16).to_le_bytes());
+        bad_count[10..12].copy_from_slice(&(12_000u16).to_le_bytes());
         let err = extract_zip_to_dir(&bad_count, &tmp).unwrap_err();
         assert!(err.contains("too many entries"), "unexpected err: {err}");
 
@@ -729,6 +871,45 @@ mod tests {
 
         let err2 = extract_zip_to_dir(&bad_size, &tmp).unwrap_err();
         assert!(err2.contains("exceeds max file size"), "unexpected err2: {err2}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn seeds_builtin_botsec_extension_pinned_and_blocks_removal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kryonweb_builtin_ext_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut store = ExtensionStore::default();
+        assert!(store.ensure_builtin_extensions(&tmp));
+        assert_eq!(store.items.len(), 1);
+        let ext = &store.items[0];
+        assert_eq!(ext.id, BUILTIN_BOTSEC_ID);
+        assert_eq!(ext.version, BUILTIN_BOTSEC_VERSION);
+        assert!(ext.enabled);
+        assert!(ext.pinned);
+        assert!(ext.builtin);
+        assert!(!ext.is_unpacked);
+        assert_eq!(ext.popup_page, "popup.html");
+        assert_eq!(ext.options_page, "settings.html");
+        assert!(!ext.icon_path.is_empty());
+        assert!(tmp.join(BUILTIN_BOTSEC_ID).join("manifest.json").is_file());
+        assert!(tmp.join(BUILTIN_BOTSEC_ID).join("icons").join("icon128.png").is_file());
+
+        // Built-in extension cannot be removed
+        assert!(store.remove(0).is_none());
+        assert_eq!(store.items.len(), 1);
+
+        // User toggles (enable/disable, pin/unpin) persist across re-seeding
+        assert_eq!(store.toggle(0), Some(false));
+        assert_eq!(store.toggle_pin(0), Some(false));
+        assert!(!store.ensure_builtin_extensions(&tmp));
+        assert!(!store.items[0].enabled);
+        assert!(!store.items[0].pinned);
 
         let _ = fs::remove_dir_all(&tmp);
     }

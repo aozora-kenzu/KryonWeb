@@ -53,6 +53,17 @@ pub struct Tab {
     pub is_sleeping: bool,
     pub blocked_count: u32,
     pub last_active_epoch: u64,
+    pub zoom_pct: u32,
+}
+
+pub fn step_zoom_pct(current: u32, zoom_in: bool) -> u32 {
+    if zoom_in {
+        ((current / 10) * 10 + 10).clamp(25, 500)
+    } else if current <= 30 {
+        25
+    } else {
+        ((current.saturating_sub(1) / 10) * 10).clamp(25, 500)
+    }
 }
 
 impl Tab {
@@ -189,6 +200,7 @@ impl TabManager {
             is_sleeping: false,
             blocked_count: 0,
             last_active_epoch: now_epoch(),
+            zoom_pct: 100,
         });
         self.active_index = self.tabs.len() - 1;
         id
@@ -593,5 +605,16 @@ mod tests {
         );
         assert_eq!(wa.len(), 1);
         assert_eq!(wa.active().url, "https://app.example.test");
+    }
+
+    #[test]
+    fn steps_zoom_monotonically_within_bounds() {
+        assert_eq!(step_zoom_pct(100, true), 110);
+        assert_eq!(step_zoom_pct(125, true), 130);
+        assert_eq!(step_zoom_pct(500, true), 500);
+        assert_eq!(step_zoom_pct(100, false), 90);
+        assert_eq!(step_zoom_pct(125, false), 120);
+        assert_eq!(step_zoom_pct(30, false), 25);
+        assert_eq!(step_zoom_pct(25, false), 25);
     }
 }

@@ -3,7 +3,7 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HWND};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_DWORD,
     REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Shell::{
@@ -21,6 +21,11 @@ const CLIENT_ROOT_KEY: &str = r"Software\Clients\StartMenuInternet\KryonWeb";
 const CAPABILITIES_KEY: &str = r"Software\Clients\StartMenuInternet\KryonWeb\Capabilities";
 const CLASSES_HTML_KEY: &str = r"Software\Classes\KryonWebHTML";
 const CLASSES_URL_KEY: &str = r"Software\Classes\KryonWebURL";
+const CLASSES_APP_KEY: &str = r"Software\Classes\Applications\KryonWeb.exe";
+const HTTP_USER_CHOICE_KEY: &str =
+    r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice";
+const HTTP_USER_CHOICE_LATEST_KEY: &str =
+    r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoiceLatest\ProgId";
 const HTTPS_USER_CHOICE_KEY: &str =
     r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice";
 const HTTPS_USER_CHOICE_LATEST_KEY: &str =
@@ -115,17 +120,50 @@ fn reg_set_sz(subkey: &str, name: Option<&str>, value: &str) -> Result<(), Strin
     }
 }
 
-fn reg_read_sz(subkey: &str, name: &str) -> Option<String> {
+fn reg_set_dword(subkey: &str, name: &str, value: u32) -> Result<(), String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub_w = HSTRING::from(subkey);
+        let status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &sub_w,
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if status.is_err() {
+            return Err(format!("Failed to create/open HKCU\\{subkey}: {status:?}"));
+        }
+        let name_h = HSTRING::from(name);
+        let bytes = value.to_le_bytes();
+        let res = RegSetValueExW(hkey, &name_h, Some(0), REG_DWORD, Some(&bytes));
+        let _ = RegCloseKey(hkey);
+        if res.is_err() {
+            return Err(format!("Failed to set DWORD HKCU\\{subkey}\\{name}: {res:?}"));
+        }
+        Ok(())
+    }
+}
+
+fn reg_read_sz(subkey: &str, name: Option<&str>) -> Option<String> {
     unsafe {
         let mut hkey = HKEY::default();
         let sub_w = HSTRING::from(subkey);
         if RegOpenKeyExW(HKEY_CURRENT_USER, &sub_w, Some(0), KEY_READ, &mut hkey).is_err() {
             return None;
         }
-        let name_w = HSTRING::from(name);
+        let name_h = name.map(HSTRING::from);
+        let name_ptr = match name_h {
+            Some(ref h) => PCWSTR(h.as_ptr()),
+            None => PCWSTR::null(),
+        };
         let mut ty = REG_VALUE_TYPE::default();
         let mut size: u32 = 0;
-        let q1 = RegQueryValueExW(hkey, &name_w, None, Some(&mut ty), None, Some(&mut size));
+        let q1 = RegQueryValueExW(hkey, name_ptr, None, Some(&mut ty), None, Some(&mut size));
         if q1.is_err() || size < 2 || ty != REG_SZ {
             let _ = RegCloseKey(hkey);
             return None;
@@ -133,7 +171,7 @@ fn reg_read_sz(subkey: &str, name: &str) -> Option<String> {
         let mut buf = vec![0u8; size as usize];
         let q2 = RegQueryValueExW(
             hkey,
-            &name_w,
+            name_ptr,
             None,
             Some(&mut ty),
             Some(buf.as_mut_ptr()),
@@ -211,7 +249,7 @@ pub fn register_exe(exe_path: &Path) -> Result<(), String> {
         &open_cmd,
     )?;
 
-    // 3. StartMenuInternet & Capabilities
+    // 3. StartMenuInternet, InstallInfo & Capabilities
     reg_set_sz(CLIENT_ROOT_KEY, None, APP_REG_NAME)?;
     reg_set_sz(&format!(r"{CLIENT_ROOT_KEY}\DefaultIcon"), None, &icon_loc)?;
     reg_set_sz(
@@ -219,6 +257,12 @@ pub fn register_exe(exe_path: &Path) -> Result<(), String> {
         None,
         &launch_cmd,
     )?;
+
+    let install_info_key = format!(r"{CLIENT_ROOT_KEY}\InstallInfo");
+    reg_set_sz(&install_info_key, Some("ReinstallCommand"), &launch_cmd)?;
+    reg_set_sz(&install_info_key, Some("ShowIconsCommand"), &launch_cmd)?;
+    reg_set_sz(&install_info_key, Some("HideIconsCommand"), &launch_cmd)?;
+    reg_set_dword(&install_info_key, "IconsVisible", 1)?;
 
     reg_set_sz(CAPABILITIES_KEY, Some("ApplicationName"), APP_REG_NAME)?;
     reg_set_sz(
@@ -243,7 +287,22 @@ pub fn register_exe(exe_path: &Path) -> Result<(), String> {
         reg_set_sz(&file_assoc_key, Some(ext), PROG_ID_HTML)?;
     }
 
-    // 4. RegisteredApplications (pintu masuk agar tampil di Windows Default Apps)
+    // 4. Applications\KryonWeb.exe & OpenWithProgids for Shell association stability
+    reg_set_sz(CLASSES_APP_KEY, Some("FriendlyAppName"), APP_REG_NAME)?;
+    reg_set_sz(&format!(r"{CLASSES_APP_KEY}\DefaultIcon"), None, &icon_loc)?;
+    reg_set_sz(
+        &format!(r"{CLASSES_APP_KEY}\shell\open\command"),
+        None,
+        &open_cmd,
+    )?;
+    let supported_types_key = format!(r"{CLASSES_APP_KEY}\SupportedTypes");
+    for ext in FILE_ASSOCIATIONS {
+        reg_set_sz(&supported_types_key, Some(ext), "")?;
+        let open_with_key = format!(r"Software\Classes\{ext}\OpenWithProgids");
+        reg_set_sz(&open_with_key, Some(PROG_ID_HTML), "")?;
+    }
+
+    // 5. RegisteredApplications (pintu masuk agar tampil di Windows Default Apps)
     reg_set_sz(REGISTERED_APPS_KEY, Some(APP_REG_NAME), CAPABILITIES_KEY)?;
 
     notify_shell_assoc_changed();
@@ -272,17 +331,24 @@ fn is_kryon_prog_id(prog_id: &str) -> bool {
     prog_id.eq_ignore_ascii_case(PROG_ID_URL) || prog_id.eq_ignore_ascii_case(PROG_ID_HTML)
 }
 
-fn effective_default_browser(registered: bool, prog_id: Option<&str>) -> bool {
-    registered && prog_id.map(is_kryon_prog_id).unwrap_or(false)
+fn effective_default_browser(
+    registered: bool,
+    http_prog_id: Option<&str>,
+    https_prog_id: Option<&str>,
+) -> bool {
+    registered
+        && http_prog_id.map(is_kryon_prog_id).unwrap_or(false)
+        && https_prog_id.map(is_kryon_prog_id).unwrap_or(false)
 }
 
-fn query_https_prog_id() -> Option<String> {
+fn query_protocol_prog_id(proto: &str) -> Option<String> {
     unsafe {
+        let proto_h = HSTRING::from(proto);
         let mut len: u32 = 0;
         let _ = AssocQueryStringW(
             ASSOCF_IS_PROTOCOL,
             ASSOCSTR_PROGID,
-            w!("https"),
+            &proto_h,
             None,
             None,
             &mut len,
@@ -292,7 +358,7 @@ fn query_https_prog_id() -> Option<String> {
             if AssocQueryStringW(
                 ASSOCF_IS_PROTOCOL,
                 ASSOCSTR_PROGID,
-                w!("https"),
+                &proto_h,
                 None,
                 Some(windows::core::PWSTR(buf.as_mut_ptr())),
                 &mut len,
@@ -307,9 +373,91 @@ fn query_https_prog_id() -> Option<String> {
             }
         }
     }
-    reg_read_sz(HTTPS_USER_CHOICE_LATEST_KEY, "ProgId")
+    let (latest_key, choice_key) = if proto.eq_ignore_ascii_case("http") {
+        (HTTP_USER_CHOICE_LATEST_KEY, HTTP_USER_CHOICE_KEY)
+    } else {
+        (HTTPS_USER_CHOICE_LATEST_KEY, HTTPS_USER_CHOICE_KEY)
+    };
+    reg_read_sz(latest_key, Some("ProgId"))
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| reg_read_sz(HTTPS_USER_CHOICE_KEY, "ProgId").filter(|s| !s.trim().is_empty()))
+        .or_else(|| reg_read_sz(choice_key, Some("ProgId")).filter(|s| !s.trim().is_empty()))
+}
+
+pub fn parse_exe_from_open_command(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let path = rest[..end].trim();
+        return if path.is_empty() {
+            None
+        } else {
+            Some(path.to_string())
+        };
+    }
+    let first = trimmed.split_whitespace().next()?.trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(first.to_string())
+    }
+}
+
+fn normalize_path_cmp(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn should_heal_registration(
+    registered_exe: Option<&Path>,
+    current_exe: &Path,
+    registered_exists: bool,
+    has_app_key: bool,
+    current_is_installed: bool,
+) -> bool {
+    if !has_app_key {
+        return true;
+    }
+    let Some(reg_exe) = registered_exe else {
+        return true;
+    };
+    if normalize_path_cmp(reg_exe) != normalize_path_cmp(current_exe) {
+        return !registered_exists || current_is_installed;
+    }
+    false
+}
+
+/// Repairs an existing opt-in HKCU registration if its path is stale or missing
+/// supplemental `Applications\KryonWeb.exe` keys. Preserves Zero Registry when unregistered.
+pub fn heal_registration_if_stale(current_is_installed: bool) -> bool {
+    if !is_registered() {
+        return false;
+    }
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let open_cmd = reg_read_sz(&format!(r"{CLASSES_URL_KEY}\shell\open\command"), None);
+    let parsed_exe = open_cmd
+        .as_deref()
+        .and_then(parse_exe_from_open_command)
+        .map(std::path::PathBuf::from);
+    let registered_exists = parsed_exe.as_deref().map(|p| p.is_file()).unwrap_or(false);
+    let has_app_key = reg_key_exists(CLASSES_APP_KEY);
+
+    if should_heal_registration(
+        parsed_exe.as_deref(),
+        &current_exe,
+        registered_exists,
+        has_app_key,
+        current_is_installed,
+    ) {
+        register_exe(&current_exe).is_ok()
+    } else {
+        false
+    }
 }
 
 /// Menghapus seluruh entri registrasi browser KryonWeb di `HKCU` (kembali ke Zero Registry).
@@ -334,11 +482,40 @@ pub fn unregister() -> Result<(), String> {
             }
         }
 
-        for tree in [CLIENT_ROOT_KEY, CLASSES_HTML_KEY, CLASSES_URL_KEY] {
+        for tree in [
+            CLIENT_ROOT_KEY,
+            CLASSES_HTML_KEY,
+            CLASSES_URL_KEY,
+            CLASSES_APP_KEY,
+        ] {
             let tree_w = HSTRING::from(tree);
             let res = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(tree_w.as_ptr()));
             if res.is_err() && res != ERROR_FILE_NOT_FOUND && res != ERROR_PATH_NOT_FOUND {
                 return Err(format!("Failed to delete HKCU\\{tree}: {res:?}"));
+            }
+        }
+
+        let prog_id_w = HSTRING::from(PROG_ID_HTML);
+        for ext in FILE_ASSOCIATIONS {
+            let open_with_key = format!(r"Software\Classes\{ext}\OpenWithProgids");
+            let sub_w = HSTRING::from(open_with_key.as_str());
+            let mut ow_hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                &sub_w,
+                Some(0),
+                KEY_SET_VALUE,
+                &mut ow_hkey,
+            )
+            .is_ok()
+            {
+                let del = RegDeleteValueW(ow_hkey, &prog_id_w);
+                let _ = RegCloseKey(ow_hkey);
+                if del.is_err() && del != ERROR_FILE_NOT_FOUND && del != ERROR_PATH_NOT_FOUND {
+                    return Err(format!(
+                        "Failed to delete {PROG_ID_HTML} from HKCU\\{open_with_key}: {del:?}"
+                    ));
+                }
             }
         }
     }
@@ -348,7 +525,7 @@ pub fn unregister() -> Result<(), String> {
 
 /// Read-only check (tidak pernah menulis ke Registry).
 pub fn is_registered() -> bool {
-    reg_read_sz(REGISTERED_APPS_KEY, APP_REG_NAME)
+    reg_read_sz(REGISTERED_APPS_KEY, Some(APP_REG_NAME))
         .map(|v| {
             let trimmed = v.trim();
             !trimmed.is_empty() && reg_key_exists(trimmed)
@@ -356,16 +533,24 @@ pub fn is_registered() -> bool {
         .unwrap_or(false)
 }
 
-/// Read-only check apakah `https` saat ini diarahkan ke KryonWeb (dan masih terdaftar).
+/// Read-only check apakah `http` dan `https` saat ini diarahkan ke KryonWeb (dan masih terdaftar).
 #[allow(dead_code)]
 pub fn is_default_browser() -> bool {
-    effective_default_browser(is_registered(), query_https_prog_id().as_deref())
+    effective_default_browser(
+        is_registered(),
+        query_protocol_prog_id("http").as_deref(),
+        query_protocol_prog_id("https").as_deref(),
+    )
 }
 
 /// Mengembalikan `(is_registered, is_default_browser)` secara read-only.
 pub fn status() -> (bool, bool) {
     let registered = is_registered();
-    let is_default = effective_default_browser(registered, query_https_prog_id().as_deref());
+    let is_default = effective_default_browser(
+        registered,
+        query_protocol_prog_id("http").as_deref(),
+        query_protocol_prog_id("https").as_deref(),
+    );
     (registered, is_default)
 }
 
@@ -399,26 +584,26 @@ mod tests {
 
     #[test]
     fn builds_quoted_registry_commands_and_icon() {
-        let exe = Path::new(r"D:\Aplikasi\KryonWeb Portable\KryonWeb.exe");
+        let exe = Path::new(r"C:\Apps\KryonWeb Portable\KryonWeb.exe");
         assert_eq!(
             build_open_command(exe),
-            r#""D:\Aplikasi\KryonWeb Portable\KryonWeb.exe" "%1""#
+            r#""C:\Apps\KryonWeb Portable\KryonWeb.exe" "%1""#
         );
         assert_eq!(
             build_launch_command(exe),
-            r#""D:\Aplikasi\KryonWeb Portable\KryonWeb.exe""#
+            r#""C:\Apps\KryonWeb Portable\KryonWeb.exe""#
         );
         assert_eq!(
             build_icon_location(exe),
-            r#""D:\Aplikasi\KryonWeb Portable\KryonWeb.exe",0"#
+            r#""C:\Apps\KryonWeb Portable\KryonWeb.exe",0"#
         );
     }
 
     #[test]
     fn converts_windows_local_and_unc_paths_to_file_urls() {
         assert_eq!(
-            local_path_to_file_url(r"C:\Users\Rahma\My Docs\index.html"),
-            Some("file:///C:/Users/Rahma/My%20Docs/index.html".to_string())
+            local_path_to_file_url(r"C:\Users\User\My Docs\index.html"),
+            Some("file:///C:/Users/User/My%20Docs/index.html".to_string())
         );
         assert_eq!(
             local_path_to_file_url(r#"  "D:\test\page#1.htm"  "#),
@@ -433,18 +618,79 @@ mod tests {
     }
 
     #[test]
-    fn effective_default_requires_registration_and_matching_prog_id() {
-        assert!(effective_default_browser(true, Some("KryonWebURL")));
-        assert!(effective_default_browser(true, Some("kryonwebhtml")));
-        assert!(!effective_default_browser(false, Some("KryonWebURL")));
-        assert!(!effective_default_browser(true, Some("FirefoxURL-308046B0AF4A39CB")));
-        assert!(!effective_default_browser(true, None));
-        assert!(!effective_default_browser(false, None));
+    fn effective_default_requires_registration_and_matching_http_and_https() {
+        assert!(effective_default_browser(
+            true,
+            Some("KryonWebURL"),
+            Some("KryonWebURL")
+        ));
+        assert!(effective_default_browser(
+            true,
+            Some("kryonweburl"),
+            Some("kryonwebhtml")
+        ));
+        assert!(!effective_default_browser(
+            true,
+            Some("MSEdgeHTM"),
+            Some("KryonWebURL")
+        ));
+        assert!(!effective_default_browser(
+            true,
+            Some("KryonWebURL"),
+            Some("MSEdgeHTM")
+        ));
+        assert!(!effective_default_browser(
+            false,
+            Some("KryonWebURL"),
+            Some("KryonWebURL")
+        ));
+        assert!(!effective_default_browser(
+            true,
+            Some("FirefoxURL-308046B0AF4A39CB"),
+            Some("FirefoxURL-308046B0AF4A39CB")
+        ));
+        assert!(!effective_default_browser(true, Some("KryonWebURL"), None));
+        assert!(!effective_default_browser(true, None, Some("KryonWebURL")));
+        assert!(!effective_default_browser(false, None, None));
+    }
+
+    #[test]
+    fn parses_exe_path_from_quoted_and_unquoted_open_command() {
+        assert_eq!(
+            parse_exe_from_open_command(r#""C:\Apps\KryonWeb Portable\KryonWeb.exe" "%1""#),
+            Some(r"C:\Apps\KryonWeb Portable\KryonWeb.exe".to_string())
+        );
+        assert_eq!(
+            parse_exe_from_open_command(r#"C:\KryonWeb\KryonWeb.exe "%1""#),
+            Some(r"C:\KryonWeb\KryonWeb.exe".to_string())
+        );
+        assert_eq!(parse_exe_from_open_command(""), None);
+        assert_eq!(parse_exe_from_open_command(r#""""#), None);
+    }
+
+    #[test]
+    fn should_heal_registration_handles_stale_portable_and_preserves_valid_installed() {
+        let old = Path::new(r"D:\OldPortable\KryonWeb.exe");
+        let cur = Path::new(r"C:\Users\Me\AppData\Local\KryonWeb\KryonWeb.exe");
+        let port = Path::new(r"E:\TempPortable\KryonWeb.exe");
+
+        // Already matching and has app key -> no rewrite needed
+        assert!(!should_heal_registration(Some(cur), cur, true, true, true));
+        // Missing Applications\KryonWeb.exe key -> heal
+        assert!(should_heal_registration(Some(cur), cur, true, false, true));
+        // Missing or unparseable open command -> heal
+        assert!(should_heal_registration(None, cur, false, true, false));
+        // Registered exe no longer exists -> heal to current exe
+        assert!(should_heal_registration(Some(old), port, false, true, false));
+        // Valid installed copy exists, running temporary portable -> preserve installed!
+        assert!(!should_heal_registration(Some(cur), port, true, true, false));
+        // Running installed copy when registry points to another existing portable -> heal to installed
+        assert!(should_heal_registration(Some(old), cur, true, true, true));
     }
 
     #[test]
     fn shell_assoc_query_reads_current_https_handler() {
-        let prog_id = query_https_prog_id();
+        let prog_id = query_protocol_prog_id("https");
         println!("detected https prog_id = {prog_id:?}");
         assert!(prog_id.is_some());
     }

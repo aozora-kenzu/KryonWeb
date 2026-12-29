@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-29
+Built-in BotSec Password Manager, Firefox zoom bar, and Web App link routing
+
+### Added
+- Built-in **BotSec Password Manager v2.0.0** extension embedded directly in `KryonWeb.exe` (`assets/extensions/botsec-password-manager.zip`), auto-extracted to `data/extensions/botsec-password-manager/`, enabled and pinned in the toolbar by default, and protected from accidental removal (Enable/Disable and Pin/Unpin supported).
+- Firefox-style rounded zoom indicator pill inside the URL address bar when active tab zoom differs from `100%`, with hover feedback, 6-language tooltip, and click-to-reset to `100%`, plus `Ctrl++` / `Ctrl+-` / `Ctrl+0` chrome shortcuts.
+- Firefox-style inline URL host autofill (`EM_SETSEL`) and debounced live OpenSearch suggestions dropdown in the omnibox.
+- Circular Google profile avatar toolbar button next to Extensions with clickable account & Drive sync popup menu.
+
+### Changed
+- External Default Browser URL clicks now open a new tab inside an already-open KryonWeb window (`WM_COPYDATA`) instead of spawning a duplicate window, while launching with no URL or `--new-window` preserves Multi-Window Mode.
+- Hardened Default Browser registration in both KryonWeb and `KryonWeb-Setup.exe` with `HKCU\Software\Classes\Applications\KryonWeb.exe`, `OpenWithProgids`, `StartMenuInternet\KryonWeb\InstallInfo`, dual `http` + `https` status checks, and opt-in startup auto-heal for stale portable paths (preserving Zero Registry when unregistered).
+- Tidied More Bookmarks (`»`) and Bookmark Folder popups with crisp right-aligned chevrons, hover-to-open cascading side submenus (auto-flipping near screen edges), and `Open All in Tabs`.
+
+### Fixed
+- Fixed taskbar Web App (`--app=`) windows opening clicked `target="_blank"`, middle-click, and out-of-scope external URLs inside the tabless Web App window; links now forward cleanly to the parent KryonWeb browser while keeping same-site navigation and OAuth/SSO sign-in inside the Web App.
+- Fixed 3-dots menu closing immediately on `−` / `%` / `+` zoom clicks and failing to reflect `Ctrl+Scroll` zoom; per-tab zoom now syncs live via WebView2 `ZoomFactorChanged` while keeping the menu open.
+- Fixed a 28 px black bar briefly appearing beneath the URL bar on first navigation when *Only Show Bookmarks Bar on New Tab* is enabled.
+
 ## [1.0.0] - 2026-12-29
 Initial release with Safari header, Welcome Tour, Hugeicons, and Drive Sync
 

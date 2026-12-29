@@ -8,7 +8,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, SendMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_COPYDATA,
+    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, IsIconic, SendMessageW,
+    SetForegroundWindow, ShowWindow, SW_RESTORE, WM_COPYDATA,
 };
 
 pub const COPYDATA_KRYON_MAGIC: usize = 0x4B52_594E;
@@ -71,22 +72,29 @@ impl Drop for SingleInstance {
     }
 }
 
-#[allow(dead_code)]
-fn notify_existing_instance(storage_root: &Path, forward_url: Option<&str>) {
+/// Forward a URL opened from outside the app (e.g. Default Browser link click)
+/// to an already-running browser window for the same `storage_root`.
+/// Returns `true` if the URL was handed off to an existing window.
+pub fn try_forward_url_to_existing(storage_root: &Path, url: &str) -> bool {
     let class_name = HSTRING::from(main_window_class_for(storage_root));
     unsafe {
         let Ok(existing) = FindWindowW(&class_name, None) else {
-            return;
+            return false;
         };
         if existing.is_invalid() {
-            return;
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(existing, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
         }
         if IsIconic(existing).as_bool() {
             let _ = ShowWindow(existing, SW_RESTORE);
         }
         let _ = SetForegroundWindow(existing);
 
-        let payload = forward_url.unwrap_or("").as_bytes();
+        let payload = url.as_bytes();
         let cds = COPYDATASTRUCT {
             dwData: COPYDATA_KRYON_MAGIC,
             cbData: payload.len() as u32,
@@ -102,7 +110,13 @@ fn notify_existing_instance(storage_root: &Path, forward_url: Option<&str>) {
             Some(WPARAM(0)),
             Some(LPARAM(&cds as *const _ as isize)),
         );
+        true
     }
+}
+
+#[allow(dead_code)]
+fn notify_existing_instance(storage_root: &Path, forward_url: Option<&str>) {
+    let _ = try_forward_url_to_existing(storage_root, forward_url.unwrap_or(""));
 }
 
 #[cfg(test)]

@@ -310,6 +310,95 @@ pub fn spawn_webapp_process(launch: &WebAppLaunch) -> Result<(), String> {
     Ok(())
 }
 
+pub fn registrable_domain(host: &str) -> String {
+    let cleaned = host
+        .trim()
+        .trim_matches('.')
+        .to_ascii_lowercase();
+    let stripped = cleaned.strip_prefix("www.").unwrap_or(&cleaned);
+    if stripped.is_empty()
+        || stripped.contains(':')
+        || stripped.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return stripped.to_string();
+    }
+    let labels: Vec<&str> = stripped.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 {
+        return labels.join(".");
+    }
+    let tail2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    const MULTI_PART_TLDS: &[&str] = &[
+        "co.uk", "org.uk", "gov.uk", "co.id", "or.id", "ac.id", "go.id", "web.id", "my.id",
+        "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp", "com.br", "com.sg", "com.my",
+        "com.tw", "com.hk", "co.kr", "co.in", "co.nz", "com.tr", "com.mx",
+    ];
+    if MULTI_PART_TLDS.contains(&tail2.as_str()) {
+        labels[labels.len() - 3..].join(".")
+    } else {
+        tail2
+    }
+}
+
+pub fn is_auth_or_sso_host(host: &str) -> bool {
+    let h = host.trim().trim_matches('.').to_ascii_lowercase();
+    const EXACT_AUTH_HOSTS: &[&str] = &[
+        "accounts.google.com",
+        "accounts.youtube.com",
+        "myaccount.google.com",
+        "consent.google.com",
+        "consent.youtube.com",
+        "gds.google.com",
+        "oauth2.googleapis.com",
+        "login.microsoftonline.com",
+        "login.live.com",
+        "account.live.com",
+        "login.windows.net",
+        "appleid.apple.com",
+        "idmsa.apple.com",
+        "challenges.cloudflare.com",
+    ];
+    if EXACT_AUTH_HOSTS.contains(&h.as_str()) {
+        return true;
+    }
+    const SUFFIX_AUTH_HOSTS: &[&str] = &[
+        "auth0.com",
+        "okta.com",
+        "onelogin.com",
+        "duosecurity.com",
+        "hcaptcha.com",
+        "recaptcha.net",
+    ];
+    SUFFIX_AUTH_HOSTS
+        .iter()
+        .any(|sfx| h == *sfx || h.ends_with(&format!(".{sfx}")))
+}
+
+/// Returns `true` if `url` belongs inside the Web App window (same registrable domain,
+/// non-http(s) internal schemes, YouTube shortlinks for YouTube apps, or auth/SSO hosts).
+/// Returns `false` for out-of-scope external websites that should open in the main browser.
+pub fn is_url_in_webapp_scope(url: &str, app_url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return true;
+    }
+    let Some(target_host) = extract_host(trimmed) else {
+        return true;
+    };
+    let Some(scope_host) = extract_host(app_url) else {
+        return true;
+    };
+    if is_auth_or_sso_host(target_host) {
+        return true;
+    }
+    let target_dom = registrable_domain(target_host);
+    let scope_dom = registrable_domain(scope_host);
+    if target_dom == scope_dom {
+        return true;
+    }
+    scope_dom == "youtube.com" && target_dom == "youtu.be"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +450,22 @@ mod tests {
         assert!(a.starts_with("AKZTeam.KryonWeb.Browser."));
         assert_ne!(a, b);
         assert_ne!(a, "KryonWeb.WebApp.youtube");
+    }
+
+    #[test]
+    fn webapp_scope_keeps_same_site_and_sso_and_forwards_external_links() {
+        let yt = "https://www.youtube.com/";
+        assert!(is_url_in_webapp_scope("https://www.youtube.com/watch?v=123", yt));
+        assert!(is_url_in_webapp_scope("https://m.youtube.com/", yt));
+        assert!(is_url_in_webapp_scope("https://studio.youtube.com/", yt));
+        assert!(is_url_in_webapp_scope("https://youtu.be/abc", yt));
+        assert!(is_url_in_webapp_scope("https://accounts.google.com/ServiceLogin", yt));
+        assert!(is_url_in_webapp_scope("about:blank", yt));
+        assert!(is_url_in_webapp_scope("blob:https://www.youtube.com/1234", yt));
+
+        assert!(!is_url_in_webapp_scope("https://github.com/aozora-kenzu/KryonWeb", yt));
+        assert!(!is_url_in_webapp_scope("https://sociabuzz.com/akz_team/tribe", yt));
+        assert!(!is_url_in_webapp_scope("https://www.google.com/search?q=test", yt));
+        assert!(!is_url_in_webapp_scope("https://example.co.id/page", "https://other.co.id/"));
     }
 }

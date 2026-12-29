@@ -31,6 +31,7 @@ pub enum HitTarget {
     VerticalToggle,
     VerticalCollapseToggle,
     Omnibox,
+    ZoomPill,
     AddToTaskbar,
     OpenInMainBrowser,
     QuickTranslateBtn,
@@ -47,6 +48,7 @@ pub enum HitTarget {
     Menu,
     BookmarkItem(usize),
     BookmarkFolder(usize),
+    BookmarkOverflow,
     StartSearch,
     StartSearchSubmit,
     EmberBottomBtn,
@@ -105,6 +107,8 @@ pub struct LayoutRects {
     pub group_headers: Vec<GroupRect>,
     pub bookmark_items: Vec<BookmarkRect>,
     pub bookmark_folders: Vec<(String, RECT)>,
+    pub bookmark_overflow_btn: RECT,
+    pub bookmark_overflow_entries: Vec<BookmarkBarEntry>,
     pub new_tab: RECT,
     pub new_private: RECT,
     pub win_min: RECT,
@@ -117,6 +121,7 @@ pub struct LayoutRects {
     pub vertical_toggle: RECT,
     pub omnibox: RECT,
     pub edit: RECT,
+    pub zoom_pill: RECT,
     pub add_to_taskbar: RECT,
     pub quick_translate: RECT,
     pub copy_url_btn: RECT,
@@ -212,6 +217,8 @@ impl LayoutRects {
                 group_headers: Vec::new(),
                 bookmark_items: Vec::new(),
                 bookmark_folders: Vec::new(),
+                bookmark_overflow_btn: empty_rect(),
+                bookmark_overflow_entries: Vec::new(),
                 new_tab: empty_rect(),
                 new_private: empty_rect(),
                 win_min: wn,
@@ -224,6 +231,7 @@ impl LayoutRects {
                 vertical_toggle: empty_rect(),
                 omnibox: empty_rect(),
                 edit: empty_rect(),
+                zoom_pill: empty_rect(),
                 add_to_taskbar: open_main,
                 quick_translate: empty_rect(),
                 copy_url_btn: empty_rect(),
@@ -424,7 +432,18 @@ impl LayoutRects {
         } else {
             empty_rect()
         };
-        let add_to_taskbar = if !is_internal_url(&tabs_mgr.active().url) && omni_w >= s(240) {
+        let active_tab_ref = tabs_mgr.active();
+        let zoom_pill = if !is_internal_url(&active_tab_ref.url) && active_tab_ref.zoom_pct != 100 && omni_w >= s(220) {
+            let zp_w = if active_tab_ref.zoom_pct >= 100 { s(44) } else { s(38) };
+            let zp_h = s(20);
+            let zp_y = omnibox.top + (omni_h - zp_h) / 2;
+            let r = rect_xywh(ox_r - zp_w, zp_y, zp_w, zp_h);
+            ox_r = r.left - s(4);
+            r
+        } else {
+            empty_rect()
+        };
+        let add_to_taskbar = if !is_internal_url(&active_tab_ref.url) && omni_w >= s(240) {
             let r = rect_xywh(ox_r - in_sz, in_y, in_sz, in_sz);
             ox_r = r.left - s(2);
             r
@@ -584,35 +603,86 @@ impl LayoutRects {
             }
         }
 
-        // Bookmarks bar (folders + root bookmarks in order; supports icons-only mode)
+        // Bookmarks bar (folders + root bookmarks in order; supports icons-only mode + overflow chevron)
         let mut bookmark_items = Vec::new();
         let mut bookmark_folders = Vec::new();
+        let mut bookmark_overflow_btn = empty_rect();
+        let mut bookmark_overflow_entries = Vec::new();
         if has_bm_bar {
-            let mut bx = s(10);
-            for entry in bookmarks.top_bar_entries_with_options(config.show_other_bookmarks, &config.empty_bookmark_folders) {
+            let all_entries = bookmarks.top_bar_entries_with_options(
+                config.show_other_bookmarks,
+                &config.empty_bookmark_folders,
+            );
+            let item_gap = s(if bookmarks_icons_only { 4 } else { 5 });
+            let entry_width = |entry: &BookmarkBarEntry| -> i32 {
                 match entry {
                     BookmarkBarEntry::Folder(name) => {
-                        let est_w = if bookmarks_icons_only {
+                        if bookmarks_icons_only {
                             s(28)
                         } else {
                             (name.chars().count() as i32 * s(7) + s(30)).clamp(s(66), s(168))
-                        };
-                        if bx + est_w > width - s(10) { break; }
-                        bookmark_folders.push((name, rect_xywh(bx, bookmarks_bar.top + s(3), est_w, bm_h - s(6))));
-                        bx += est_w + s(if bookmarks_icons_only { 4 } else { 5 });
+                        }
                     }
                     BookmarkBarEntry::Bookmark(i) => {
-                        let bm = &bookmarks.items[i];
-                        let est_w = if bookmarks_icons_only {
+                        let bm = &bookmarks.items[*i];
+                        if bookmarks_icons_only {
                             s(28)
                         } else {
                             (bm.title.chars().count() as i32 * s(7) + s(26)).clamp(s(64), s(156))
-                        };
-                        if bx + est_w > width - s(10) { break; }
-                        bookmark_items.push(BookmarkRect { index: i, bounds: rect_xywh(bx, bookmarks_bar.top + s(3), est_w, bm_h - s(6)) });
-                        bx += est_w + s(if bookmarks_icons_only { 4 } else { 5 });
+                        }
                     }
                 }
+            };
+
+            let mut total_w = s(10);
+            let mut overflows = false;
+            for (idx, entry) in all_entries.iter().enumerate() {
+                let est_w = entry_width(entry);
+                if total_w + est_w > width - s(10) {
+                    overflows = true;
+                    break;
+                }
+                total_w += est_w + if idx + 1 < all_entries.len() { item_gap } else { 0 };
+            }
+
+            let chev_w = s(26);
+            let max_x = if overflows {
+                bookmark_overflow_btn = rect_xywh(
+                    (width - s(10) - chev_w).max(s(10)),
+                    bookmarks_bar.top + s(3),
+                    chev_w,
+                    bm_h - s(6),
+                );
+                bookmark_overflow_btn.left - s(4)
+            } else {
+                width - s(10)
+            };
+
+            let mut bx = s(10);
+            let mut overflow_started = false;
+            for entry in all_entries {
+                if overflow_started {
+                    bookmark_overflow_entries.push(entry);
+                    continue;
+                }
+                let est_w = entry_width(&entry);
+                if bx + est_w > max_x {
+                    overflow_started = true;
+                    bookmark_overflow_entries.push(entry);
+                    continue;
+                }
+                match entry {
+                    BookmarkBarEntry::Folder(name) => {
+                        bookmark_folders.push((name, rect_xywh(bx, bookmarks_bar.top + s(3), est_w, bm_h - s(6))));
+                    }
+                    BookmarkBarEntry::Bookmark(i) => {
+                        bookmark_items.push(BookmarkRect { index: i, bounds: rect_xywh(bx, bookmarks_bar.top + s(3), est_w, bm_h - s(6)) });
+                    }
+                }
+                bx += est_w + item_gap;
+            }
+            if bookmark_overflow_entries.is_empty() {
+                bookmark_overflow_btn = empty_rect();
             }
         }
 
@@ -691,6 +761,8 @@ impl LayoutRects {
             group_headers,
             bookmark_items,
             bookmark_folders,
+            bookmark_overflow_btn,
+            bookmark_overflow_entries,
             new_tab,
             new_private,
             win_min,
@@ -703,6 +775,7 @@ impl LayoutRects {
             vertical_toggle,
             omnibox,
             edit,
+            zoom_pill,
             add_to_taskbar,
             quick_translate,
             copy_url_btn,
@@ -748,6 +821,9 @@ impl LayoutRects {
             if self.copy_url_btn.right > self.copy_url_btn.left && contains(&self.copy_url_btn, x, y) { return HitTarget::CopyUrlBtn; }
             if self.quick_translate.right > self.quick_translate.left && contains(&self.quick_translate, x, y) {
                 return HitTarget::QuickTranslateBtn;
+            }
+            if self.zoom_pill.right > self.zoom_pill.left && contains(&self.zoom_pill, x, y) {
+                return HitTarget::ZoomPill;
             }
             if self.add_to_taskbar.right > self.add_to_taskbar.left && contains(&self.add_to_taskbar, x, y) {
                 return HitTarget::AddToTaskbar;
@@ -796,6 +872,11 @@ impl LayoutRects {
             return HitTarget::CaptionDrag;
         }
 
+        if self.bookmark_overflow_btn.right > self.bookmark_overflow_btn.left
+            && contains(&self.bookmark_overflow_btn, x, y)
+        {
+            return HitTarget::BookmarkOverflow;
+        }
         for (i, (_name, rc)) in self.bookmark_folders.iter().enumerate() {
             if contains(rc, x, y) { return HitTarget::BookmarkFolder(i); }
         }
@@ -956,6 +1037,17 @@ pub fn paint_chrome(
         if layout.add_to_taskbar.right > layout.add_to_taskbar.left {
             draw_icon_btn_bg(canvas, &layout.add_to_taskbar, s(6), hover == HitTarget::AddToTaskbar, theme);
             canvas.icon_install_app(center_x(&layout.add_to_taskbar), center_y(&layout.add_to_taskbar), s(11), stroke, if hover == HitTarget::AddToTaskbar { theme.accent } else { theme.text_muted }, 235);
+        }
+        if layout.zoom_pill.right > layout.zoom_pill.left {
+            let zhovered = hover == HitTarget::ZoomPill;
+            let zx = layout.zoom_pill.left as f32;
+            let zy = layout.zoom_pill.top as f32;
+            let zw = rect_w(&layout.zoom_pill);
+            let zh = rect_h(&layout.zoom_pill);
+            canvas.fill_round_rect(zx, zy, zw, zh, s(10), if zhovered { theme.tab_hover_bg } else { theme.card_bg }, 240);
+            canvas.stroke_round_rect(zx + 0.5, zy + 0.5, zw - 1.0, zh - 1.0, s(10), 1.0, if zhovered { theme.accent } else { theme.border }, 200);
+            let ztxt = format!("{}%", active_tab.zoom_pct);
+            draw_text_centered(hdc, assets.font_badge, &ztxt, layout.zoom_pill, if zhovered { theme.accent } else { theme.text_primary });
         }
         if layout.quick_translate.right > layout.quick_translate.left {
             draw_icon_btn_bg(canvas, &layout.quick_translate, s(6), hover == HitTarget::QuickTranslateBtn, theme);
@@ -1166,6 +1258,24 @@ pub fn paint_chrome(
                     draw_text_ellipsis(hdc, assets.font_badge, &bm.title, RECT { left: br.bounds.left + scale(23, layout.dpi), top: br.bounds.top, right: br.bounds.right - scale(6, layout.dpi), bottom: br.bounds.bottom }, theme.text_primary);
                 }
             }
+        }
+        if layout.bookmark_overflow_btn.right > layout.bookmark_overflow_btn.left {
+            let orc = &layout.bookmark_overflow_btn;
+            if hover == HitTarget::BookmarkOverflow {
+                canvas.fill_round_rect(orc.left as f32, orc.top as f32, rect_w(orc), rect_h(orc), s(6), theme.card_hover_bg, 255);
+            }
+            let cx = center_x(orc);
+            let cy = center_y(orc);
+            let sf = layout.dpi as f32 / 96.0;
+            let sz = 3.2 * sf;
+            let off = 2.4 * sf;
+            let col = if hover == HitTarget::BookmarkOverflow { theme.text_primary } else { theme.text_muted };
+            let st = (stroke * 0.95).max(1.1);
+            // Double chevron (>>)
+            canvas.draw_line(cx - off - sz * 0.5, cy - sz, cx - off + sz * 0.5, cy, st, col, 240);
+            canvas.draw_line(cx - off + sz * 0.5, cy, cx - off - sz * 0.5, cy + sz, st, col, 240);
+            canvas.draw_line(cx + off - sz * 0.5, cy - sz, cx + off + sz * 0.5, cy, st, col, 240);
+            canvas.draw_line(cx + off + sz * 0.5, cy, cx + off - sz * 0.5, cy + sz, st, col, 240);
         }
     }
 
@@ -1589,6 +1699,7 @@ pub fn tooltip_for_hover(
         HitTarget::Forward => (tr(lang, "tt_forward").into(), layout.forward),
         HitTarget::Home => (tr(lang, "tb_home").into(), layout.home),
         HitTarget::AdBlock => (tr(lang, "tt_adblock").into(), layout.adblock),
+        HitTarget::ZoomPill => (tr(lang, "tt_zoom_reset").into(), layout.zoom_pill),
         HitTarget::AddToTaskbar => (tr(lang, "tt_add_taskbar").into(), layout.add_to_taskbar),
         HitTarget::OpenInMainBrowser => (tr(lang, "tt_open_in_kryon").into(), layout.add_to_taskbar),
         HitTarget::QuickTranslateBtn => (tr(lang, "tt_quick_translate").into(), layout.quick_translate),
@@ -1617,6 +1728,7 @@ pub fn tooltip_for_hover(
             let br = layout.bookmark_items.iter().find(|b| b.index == i)?;
             (bm.title.clone(), br.bounds)
         }
+        HitTarget::BookmarkOverflow => (tr(lang, "tt_more_bookmarks").into(), layout.bookmark_overflow_btn),
         HitTarget::Menu => (tr(lang, "tt_menu").into(), layout.menu),
         HitTarget::WinMin => (tr(lang, "tt_minimize").into(), layout.win_min),
         HitTarget::WinMax => (tr(lang, "tt_maximize").into(), layout.win_max),
@@ -1680,6 +1792,7 @@ pub fn paint_tooltip(
             let Some(br) = layout.bookmark_items.iter().find(|b| b.index == i) else { return };
             (bm.title.as_str(), br.bounds)
         }
+        HitTarget::BookmarkOverflow => ("More bookmarks", layout.bookmark_overflow_btn),
         HitTarget::Menu => ("Menu", layout.menu),
         HitTarget::WinMin => ("Minimize", layout.win_min),
         HitTarget::WinMax => ("Maximize / Restore", layout.win_max),

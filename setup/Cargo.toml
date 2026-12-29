@@ -1,6 +1,6 @@
 [package]
 name = "kryonweb-setup"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "KryonWeb Installer and Uninstaller"
 authors = ["Aozora Kenzu <aozora@botsec.dev>"]

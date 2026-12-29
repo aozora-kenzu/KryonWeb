@@ -272,17 +272,22 @@ pub fn paint_extensions_page(
                 draw_text_centered(hdc, assets.font_ui_bold, &ch_lbl, ib, badge_col);
             }
 
-            let text_right = right - s(248);
-            let title = format!("{}   {}", ext.name, ext.version);
+            let text_right = if ext.builtin { right - s(212) } else { right - s(248) };
+            let title = if ext.builtin {
+                format!("{}   {}   •   Built-in", ext.name, ext.version)
+            } else {
+                format!("{}   {}", ext.name, ext.version)
+            };
             draw_text_ellipsis(hdc, assets.font_ui_bold, &title, RECT { left: left + s(70), top: y + s(16), right: text_right, bottom: y + s(38) }, theme.text_primary);
             let desc = if ext.description.trim().is_empty() { ext.id.as_str() } else { ext.description.as_str() };
             draw_text_ellipsis(hdc, assets.font_ui_sm, desc, RECT { left: left + s(70), top: y + s(38), right: text_right, bottom: y + s(60) }, theme.text_muted);
 
-            // Action icon buttons matching reference layout: [Pin] [Reload] [Options] [Trash] [Toggle]
+            // Action icon buttons: [Pin] [Reload] [Options] ([Trash] if removable) [Toggle]
             let btn_top = y + s(24);
             let btn_bot = y + s(52);
+            let shift_x = if ext.builtin { s(36) } else { 0 };
 
-            let pin_rc = RECT { left: right - s(222), top: btn_top, right: right - s(194), bottom: btn_bot };
+            let pin_rc = RECT { left: right - s(222) + shift_x, top: btn_top, right: right - s(194) + shift_x, bottom: btn_bot };
             let pin_hov = hover_idx == Some(hits.len());
             if pin_hov {
                 canvas.fill_round_rect(pin_rc.left as f32, pin_rc.top as f32, rect_w(&pin_rc), rect_h(&pin_rc), sf(7), theme.tab_hover_bg, 255);
@@ -291,7 +296,7 @@ pub fn paint_extensions_page(
             canvas.icon_pin((pin_rc.left + pin_rc.right) as f32 * 0.5, (pin_rc.top + pin_rc.bottom) as f32 * 0.5, sf(13), stroke, pin_col, 240);
             push_hit(&mut hits, pin_rc, PageAction::PinExtension(i));
 
-            let rel_rc = RECT { left: right - s(186), top: btn_top, right: right - s(158), bottom: btn_bot };
+            let rel_rc = RECT { left: right - s(186) + shift_x, top: btn_top, right: right - s(158) + shift_x, bottom: btn_bot };
             let rel_hov = hover_idx == Some(hits.len());
             if rel_hov {
                 canvas.fill_round_rect(rel_rc.left as f32, rel_rc.top as f32, rect_w(&rel_rc), rect_h(&rel_rc), sf(7), theme.tab_hover_bg, 255);
@@ -299,7 +304,7 @@ pub fn paint_extensions_page(
             canvas.icon_reload((rel_rc.left + rel_rc.right) as f32 * 0.5, (rel_rc.top + rel_rc.bottom) as f32 * 0.5, sf(13), stroke, if rel_hov { theme.text_primary } else { theme.text_muted }, 230);
             push_hit(&mut hits, rel_rc, PageAction::ReloadExtension(i));
 
-            let opt_rc = RECT { left: right - s(150), top: btn_top, right: right - s(122), bottom: btn_bot };
+            let opt_rc = RECT { left: right - s(150) + shift_x, top: btn_top, right: right - s(122) + shift_x, bottom: btn_bot };
             let opt_hov = hover_idx == Some(hits.len());
             if opt_hov {
                 canvas.fill_round_rect(opt_rc.left as f32, opt_rc.top as f32, rect_w(&opt_rc), rect_h(&opt_rc), sf(7), theme.tab_hover_bg, 255);
@@ -307,13 +312,15 @@ pub fn paint_extensions_page(
             canvas.icon_settings((opt_rc.left + opt_rc.right) as f32 * 0.5, (opt_rc.top + opt_rc.bottom) as f32 * 0.5, sf(13), stroke, if opt_hov { theme.text_primary } else { theme.text_muted }, 230);
             push_hit(&mut hits, opt_rc, PageAction::ExtensionOptions(i));
 
-            let del_rc = RECT { left: right - s(114), top: btn_top, right: right - s(86), bottom: btn_bot };
-            let del_hov = hover_idx == Some(hits.len());
-            if del_hov {
-                canvas.fill_round_rect(del_rc.left as f32, del_rc.top as f32, rect_w(&del_rc), rect_h(&del_rc), sf(7), theme.tab_hover_bg, 255);
+            if !ext.builtin {
+                let del_rc = RECT { left: right - s(114), top: btn_top, right: right - s(86), bottom: btn_bot };
+                let del_hov = hover_idx == Some(hits.len());
+                if del_hov {
+                    canvas.fill_round_rect(del_rc.left as f32, del_rc.top as f32, rect_w(&del_rc), rect_h(&del_rc), sf(7), theme.tab_hover_bg, 255);
+                }
+                canvas.icon_trash((del_rc.left + del_rc.right) as f32 * 0.5, (del_rc.top + del_rc.bottom) as f32 * 0.5, sf(13), stroke, if del_hov { theme.danger } else { theme.text_muted }, 230);
+                push_hit(&mut hits, del_rc, PageAction::RemoveExtension(i));
             }
-            canvas.icon_trash((del_rc.left + del_rc.right) as f32 * 0.5, (del_rc.top + del_rc.bottom) as f32 * 0.5, sf(13), stroke, if del_hov { theme.danger } else { theme.text_muted }, 230);
-            push_hit(&mut hits, del_rc, PageAction::RemoveExtension(i));
 
             // Toggle switch
             let tog_rc = RECT { left: right - s(64), top: y + s(27), right: right - s(20), bottom: y + s(49) };

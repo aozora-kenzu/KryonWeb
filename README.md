@@ -2,7 +2,7 @@
   <img src="assets/logo.png" width="96" alt="KryonWeb Icon" />
 </p>
 
-<h1 align="center">KryonWeb v1 (v1.0.0)</h1>
+<h1 align="center">KryonWeb v1 (v1.0.1)</h1>
 
 <p align="center">
   Fast, lightweight, privacy-focused Windows desktop web browser built with Rust, Win32/GDI+, and Microsoft Edge WebView2.
@@ -53,7 +53,7 @@
 
 - **Safari-Inspired Unified Header & Flexible Tabs:** Clean integrated toolbar with Windows Minimize / Maximize / Close anchored on the far right, recessed tab strip, and optional collapsible vertical tabs with color-coded groups.
 - **4-Step First-Run Welcome Tour:** Frameless DPI-aware onboarding with cached aurora backdrop, 50-particle animation, instant 6-language pill switcher (`EN`, `ID`, `ES`, `ZH`, `VI`, `RU`), live wallpaper/theme/`AMOLED` preview, search & memory limit preferences, and **Replay** trigger in *Settings → About*.
-- **Lean Native Footprint (~8.7 MB Self-Contained):** Single native host binary powered by GDI+ double-buffered rendering, **17 embedded WebP wallpapers**, and embedded **Hugeicons** SVGs (zero CDN), running with `asInvoker` (zero UAC elevation) in both Portable and Installer modes.
+- **Lean Native Footprint (~9.3 MB Self-Contained):** Single native host binary powered by GDI+ double-buffered rendering, **17 embedded WebP wallpapers**, built-in **BotSec Password Manager v2.0.0**, and embedded **Hugeicons** SVGs (zero CDN), running with `asInvoker` (zero UAC elevation) in both Portable and Installer modes.
 - **Custom Themed Context Menus & Start Page Search:** Full custom right-click menus across the address bar, Start Page hero search input, tabs, bookmarks, and WebView2 pages (with keyboard navigation `Up`/`Down`/`Home`/`End`/`Enter`/`Esc`), paired with a 92 px live clock and independent hero search bar on New Tab.
 - **Privacy, Ad Shield & Hardened Password Vault:** Built-in ad/tracker blocker with custom ABP-style filter rules, cosmetic script, 8 DNS-over-HTTPS presets, `Ember tab` auto-expiring private tabs with per-PID isolated folders, Windows DPAPI-encrypted password vault with masked password prompt (`ES_PASSWORD`), strict origin-checked autofill, automatic 30-second clipboard cleanup, corrupt-file `.bak` protection, and custom in-app security confirmation before launching downloaded executables.
 - **Optional Google Sign-In & Drive Sync:** OAuth 2.0 PKCE loopback sign-in (3-minute timeout, fail-hard OS CSPRNG, rate-limited Cloudflare Worker `/token` relay) syncing bookmarks, history, and preferences to your own Google Drive `appDataFolder`.
@@ -63,13 +63,13 @@
 
 - **Tab & Session Management:** Pinning, duplicate, close others, reopen closed (`Ctrl+Shift+T`), mute indicator, collapsible color-coded groups, idle tab sleeping, `Douse` memory relief, multi-window support, and `data/window-state.json` persistence validated against active monitor bounds.
 - **Docked Side Panel:** Bookmarks (with folder tree & context menus), History, Downloads (Pause/Resume/Cancel + custom executable confirmation modal), Passwords (DPAPI vault + CSV import + origin-checked autofill), On-Demand Translate, Media controls (Play/Pause, Mute, PiP, speed), Quick Notes, Extensions, and Quick Settings.
-- **Extensions Support:** Install local `.crx` packages, unpacked extension folders, or download directly from Chrome Web Store with path-traversal and ZIP-bomb protection (entry count, file size, total size, and compression ratio limits).
-- **Web App Shortcuts:** Turn any website into a standalone frameless taskbar Web App with custom `.ico` and isolated `AppUserModelID`.
+- **Extensions Support:** Ships with built-in **BotSec Password Manager v2.0.0** (enabled and pinned in the toolbar by default, non-removable), and supports local `.crx` packages, unpacked extension folders, or Chrome Web Store downloads with path-traversal and ZIP-bomb protection.
+- **Omnibox, Zoom & Web App Shortcuts:** Firefox-style inline URL host autofill with live OpenSearch suggestions, per-tab zoom indicator pill in the address bar (click to reset), and standalone frameless taskbar Web Apps that cleanly forward external links to the parent KryonWeb browser.
 - **Data Portability & Localization:** HTML bookmarks import/export, Chromium/Edge/Brave/Firefox bookmark import, Chrome/Bitwarden CSV password import, and 6 built-in UI languages (`English`, `Indonesia`, `Español`, `中文`, `Tiếng Việt`, `Русский`).
 
 ## Portable & Installer Setup
 
-- **Portable Mode (default):** Download `KryonWeb.exe` (or extract `KryonWeb-v1.0.0-win-x64-portable.zip`) into any writable folder and run it directly:
+- **Portable Mode (default):** Download `KryonWeb.exe` (or extract `KryonWeb-v1.0.1-win-x64-portable.zip`) into any writable folder and run it directly:
 
 ```text
 KryonWeb/
@@ -107,7 +107,7 @@ build.bat --no-pause
 This runs the full workspace unit test suite (`cargo test --workspace`) and outputs:
 - `dist\win-x64\KryonWeb.exe` + `KryonWeb.exe.sha256`
 - `dist\win-x64\KryonWeb-Setup.exe` + `KryonWeb-Setup.exe.sha256`
-- `dist\win-x64\KryonWeb-v1.0.0-win-x64-portable.zip` + `KryonWeb-v1.0.0-win-x64-portable.zip.sha256`
+- `dist\win-x64\KryonWeb-v1.0.1-win-x64-portable.zip` + `KryonWeb-v1.0.1-win-x64-portable.zip.sha256`
 
 ## Solution Architecture
 

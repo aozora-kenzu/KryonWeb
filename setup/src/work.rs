@@ -31,6 +31,8 @@ const CLIENT_ROOT_KEY: &str = r"Software\Clients\StartMenuInternet\KryonWeb";
 const CAPABILITIES_KEY: &str = r"Software\Clients\StartMenuInternet\KryonWeb\Capabilities";
 const CLASSES_HTML_KEY: &str = r"Software\Classes\KryonWebHTML";
 const CLASSES_URL_KEY: &str = r"Software\Classes\KryonWebURL";
+const CLASSES_APP_KEY: &str = r"Software\Classes\Applications\KryonWeb.exe";
+const FILE_ASSOCIATIONS: &[&str] = &[".htm", ".html", ".shtml", ".xht", ".xhtml", ".svg", ".webp"];
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +426,32 @@ fn reg_set_sz(subkey: &str, name: Option<&str>, value: &str) {
     }
 }
 
+fn reg_set_dword(subkey: &str, name: &str, value: u32) {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub_w = HSTRING::from(subkey);
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &sub_w,
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let name_h = HSTRING::from(name);
+        let bytes = value.to_le_bytes();
+        let _ = RegSetValueExW(hkey, &name_h, Some(0), REG_DWORD, Some(&bytes));
+        let _ = RegCloseKey(hkey);
+    }
+}
+
 fn reg_read_sz(subkey: &str, name: &str) -> Option<String> {
     unsafe {
         let mut hkey = HKEY::default();
@@ -525,6 +553,12 @@ fn register_default_browser_registry(exe: &Path) {
         &launch_cmd,
     );
 
+    let install_info_key = format!(r"{CLIENT_ROOT_KEY}\InstallInfo");
+    reg_set_sz(&install_info_key, Some("ReinstallCommand"), &launch_cmd);
+    reg_set_sz(&install_info_key, Some("ShowIconsCommand"), &launch_cmd);
+    reg_set_sz(&install_info_key, Some("HideIconsCommand"), &launch_cmd);
+    reg_set_dword(&install_info_key, "IconsVisible", 1);
+
     reg_set_sz(CAPABILITIES_KEY, Some("ApplicationName"), "KryonWeb");
     reg_set_sz(
         CAPABILITIES_KEY,
@@ -543,9 +577,24 @@ fn register_default_browser_registry(exe: &Path) {
         reg_set_sz(&url_key, Some(proto), "KryonWebURL");
     }
     let file_key = format!(r"{CAPABILITIES_KEY}\FileAssociations");
-    for ext in [".htm", ".html", ".shtml", ".xht", ".xhtml", ".svg", ".webp"] {
+    for ext in FILE_ASSOCIATIONS {
         reg_set_sz(&file_key, Some(ext), "KryonWebHTML");
     }
+
+    reg_set_sz(CLASSES_APP_KEY, Some("FriendlyAppName"), "KryonWeb");
+    reg_set_sz(&format!(r"{CLASSES_APP_KEY}\DefaultIcon"), None, &icon_loc);
+    reg_set_sz(
+        &format!(r"{CLASSES_APP_KEY}\shell\open\command"),
+        None,
+        &open_cmd,
+    );
+    let supported_types_key = format!(r"{CLASSES_APP_KEY}\SupportedTypes");
+    for ext in FILE_ASSOCIATIONS {
+        reg_set_sz(&supported_types_key, Some(ext), "");
+        let open_with_key = format!(r"Software\Classes\{ext}\OpenWithProgids");
+        reg_set_sz(&open_with_key, Some("KryonWebHTML"), "");
+    }
+
     reg_set_sz(REGISTERED_APPS_KEY, Some("KryonWeb"), CAPABILITIES_KEY);
 
     unsafe {
@@ -569,9 +618,31 @@ fn unregister_default_browser_registry() {
             let _ = RegDeleteValueW(hkey, w!("KryonWeb"));
             let _ = RegCloseKey(hkey);
         }
-        for tree in [CLIENT_ROOT_KEY, CLASSES_HTML_KEY, CLASSES_URL_KEY] {
+        for tree in [
+            CLIENT_ROOT_KEY,
+            CLASSES_HTML_KEY,
+            CLASSES_URL_KEY,
+            CLASSES_APP_KEY,
+        ] {
             let tree_w = HSTRING::from(tree);
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(tree_w.as_ptr()));
+        }
+        for ext in FILE_ASSOCIATIONS {
+            let open_with_key = format!(r"Software\Classes\{ext}\OpenWithProgids");
+            let sub_w = HSTRING::from(open_with_key.as_str());
+            let mut ow_hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                &sub_w,
+                Some(0),
+                KEY_SET_VALUE,
+                &mut ow_hkey,
+            )
+            .is_ok()
+            {
+                let _ = RegDeleteValueW(ow_hkey, w!("KryonWebHTML"));
+                let _ = RegCloseKey(ow_hkey);
+            }
         }
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }

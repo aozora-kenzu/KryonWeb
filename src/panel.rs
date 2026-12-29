@@ -571,7 +571,13 @@ pub fn paint_side_panel(
                     draw_text_ellipsis(hdc, assets.font_badge, &format!("v{}  •  {}", ext.version, ext.id), RECT { left: left + s(10), top: y + s(24), right: right - s(10), bottom: y + s(39) }, theme.text_muted);
                     let tog = if ext.enabled { tr(lang, "enable") } else { tr(lang, "disable") };
                     draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: y + s(43), right: left + s(82), bottom: y + s(64) }, tog, ext.enabled, PanelAction::ToggleExtension(i));
-                    draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(88), top: y + s(43), right: left + s(166), bottom: y + s(64) }, tr(lang, "remove"), false, PanelAction::RemoveExtension(i));
+                    if ext.builtin {
+                        let b_rc = RECT { left: left + s(88), top: y + s(43), right: left + s(150), bottom: y + s(64) };
+                        canvas.fill_round_rect(b_rc.left as f32, b_rc.top as f32, (b_rc.right - b_rc.left) as f32, (b_rc.bottom - b_rc.top) as f32, sf(6), theme.tab_hover_bg, 180);
+                        draw_text_centered(hdc, assets.font_badge, "Built-in", b_rc, theme.text_muted);
+                    } else {
+                        draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(88), top: y + s(43), right: left + s(166), bottom: y + s(64) }, tr(lang, "remove"), false, PanelAction::RemoveExtension(i));
+                    }
                     y += s(78);
                 }
             }

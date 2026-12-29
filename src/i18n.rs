@@ -415,6 +415,7 @@ strings! {
     "tt_forward" => ["Forward (Alt+Right)", "Maju (Alt+Right)", "Adelante (Alt+Der)", "前进 (Alt+Right)", "Tiến tới (Alt+Right)", "Вперёд (Alt+Вправо)"],
     "tt_adblock" => ["Ad & tracker shield", "Perisai iklan & pelacak", "Escudo de anuncios", "广告与追踪拦截", "Lá chắn quảng cáo", "Блокировка рекламы и трекеров"],
     "tt_add_taskbar" => ["Add tab to taskbar", "Tambahkan tab ke taskbar", "Añadir pestaña a la barra", "将标签页固定到任务栏", "Thêm thẻ vào thanh tác vụ", "Добавить вкладку на панель задач"],
+    "tt_zoom_reset" => ["Reset zoom (100%)", "Reset zoom (100%)", "Restablecer zoom (100%)", "重置缩放 (100%)", "Đặt lại thu phóng (100%)", "Сбросить масштаб (100%)"],
     "tt_open_in_kryon" => ["Open in KryonWeb", "Buka di KryonWeb", "Abrir en KryonWeb", "在 KryonWeb 中打开", "Mở trong KryonWeb", "Открыть в KryonWeb"],
     "tt_quick_translate" => ["Quick translate", "Terjemah cepat", "Traducción rápida", "快速翻译", "Dịch nhanh", "Быстрый перевод"],
     "tt_bookmark_page" => ["Bookmark this page (Ctrl+D)", "Tandai halaman ini (Ctrl+D)", "Añadir a marcadores (Ctrl+D)", "收藏此页 (Ctrl+D)", "Đánh dấu trang này (Ctrl+D)", "В закладки (Ctrl+D)"],
@@ -429,6 +430,7 @@ strings! {
     "tt_close" => ["Close", "Tutup", "Cerrar", "关闭", "Đóng", "Закрыть"],
     "tt_new_tab" => ["New tab (Ctrl+T)", "Tab baru (Ctrl+T)", "Nueva pestaña (Ctrl+T)", "新建标签页 (Ctrl+T)", "Thẻ mới (Ctrl+T)", "Новая вкладка (Ctrl+T)"],
     "tt_ember_tab" => ["Ember tab (Ctrl+Shift+E)", "Tab Ember (Ctrl+Shift+E)", "Pestaña Ember (Ctrl+Shift+E)", "Ember 标签 (Ctrl+Shift+E)", "Thẻ Ember (Ctrl+Shift+E)", "Вкладка Ember (Ctrl+Shift+E)"],
+    "tt_more_bookmarks" => ["More bookmarks", "Markah lainnya", "Más marcadores", "更多书签", "Thêm dấu trang", "Другие закладки"],
 
     // Popups & Context Menus (popup.rs)
     "choose_own_image" => ["Choose your own image", "Pilih gambar sendiri", "Elegir tu propia imagen", "选择本地图片", "Chọn ảnh của riêng bạn", "Выбрать своё изображение"],

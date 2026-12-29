@@ -2,7 +2,7 @@ use crate::config::{
     is_extensions_url, is_internal_url, is_newtab_url, is_settings_url, resolve_address_input,
     AppConfig, Storage, WindowState, INTERNAL_EXTENSIONS, INTERNAL_NEWTAB, INTERNAL_SETTINGS,
 };
-use crate::data::{detect_installed_browsers, Bookmark, BookmarkStore, HistoryStore, NoteStore};
+use crate::data::{detect_installed_browsers, Bookmark, BookmarkBarEntry, BookmarkStore, HistoryStore, NoteStore};
 use crate::default_browser;
 use crate::dialog::{
     clear_clipboard_if_matches, confirm_dialog, copy_to_clipboard, has_clipboard_text, pick_file,
@@ -23,8 +23,8 @@ use crate::passwords::{build_autofill_script, entry_matches_url, PasswordVault};
 use crate::popup::{
     create_extension_popup_window, position_extension_popup_window, show_popup,
     BookmarkContextTarget, OmniDropdownWindow, OmniItemKind, OmniSuggestion, PopupAction,
-    PopupKind, TabPreviewWindow, TooltipWindow, WM_APP_CLOSE_EXT_POPUP, WM_APP_OMNI_PICK,
-    WM_APP_POPUP_ACTION,
+    PopupKind, TabPreviewWindow, ToastWindow, TooltipWindow, WM_APP_CLOSE_EXT_POPUP,
+    WM_APP_OMNI_PICK, WM_APP_POPUP_ACTION,
 };
 use crate::sync::{complete_google_oauth, download_avatar, effective_google_client_id, prepare_google_oauth, sync_with_google_drive, AccountProfile, SyncPayload};
 use crate::tab::{load_session, now_epoch, save_session, TabManager};
@@ -67,15 +67,15 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, IsZoomed, LoadCursorW, LoadImageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, IsIconic, IsZoomed, LoadCursorW, LoadImageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, KillTimer,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA,
     GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
     HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE,
     LR_LOADFROMFILE, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER,
     SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE,
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCCREATE,
@@ -112,6 +112,7 @@ const TIMER_TAB_PREVIEW: usize = 4;
 const TIMER_CAPTURE_PREVIEW: usize = 5;
 const TIMER_TOUR_ANIM: usize = 6;
 const TIMER_CLIPBOARD_CLEAR: usize = 7;
+const TIMER_OMNI_SUGGEST: usize = 8;
 
 #[derive(Clone)]
 enum BookmarkClipboard {
@@ -128,12 +129,14 @@ enum AsyncResult {
     GoogleSyncDone { profile: Result<AccountProfile, String>, payload: Option<SyncPayload> },
     UpdateCheckDone { manual: bool, result: Result<Option<ReleaseInfo>, String> },
     UpdateDownloadDone(Result<std::path::PathBuf, String>),
+    OmniSuggestions { seq: u64, query: String, suggestions: Vec<String> },
 }
 
 thread_local! {
     static ORIG_EDIT_PROC: RefCell<WNDPROC> = const { RefCell::new(None) };
     static ORIG_START_EDIT_PROC: RefCell<WNDPROC> = const { RefCell::new(None) };
     static MAIN_HWND_FOR_EDIT: RefCell<HWND> = RefCell::new(HWND::default());
+    static EDIT_SUPPRESS_AUTOFILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub struct App {
@@ -162,11 +165,17 @@ pub struct App {
     bm_clipboard: Option<BookmarkClipboard>,
     bm_ctx_anchor_screen: (i32, i32),
     tooltip_wnd: Option<TooltipWindow>,
+    toast_wnd: Option<ToastWindow>,
     tab_preview_wnd: Option<TabPreviewWindow>,
     preview_pending_tab: Option<usize>,
     preview_capture_tab_id: Option<u64>,
     omni_dropdown: Option<OmniDropdownWindow>,
     omni_pick_slot: Rc<RefCell<Option<OmniSuggestion>>>,
+    omni_updating_text: bool,
+    omni_typed_query: String,
+    omni_suggest_seq: u64,
+    omni_remote_query: String,
+    omni_remote_suggestions: Vec<String>,
     webapp: Option<WebAppLaunch>,
     engine: WebViewManager,
     assets: GfxAssets,
@@ -204,6 +213,7 @@ pub struct App {
     media_status: String,
     async_queue: Arc<Mutex<VecDeque<AsyncResult>>>,
     popup_result: Rc<RefCell<Option<PopupAction>>>,
+    active_popup_hwnd: Option<HWND>,
     single_instance: Option<SingleInstance>,
     account: Option<AccountProfile>,
     account_avatar_img: Option<GdiImage>,
@@ -282,7 +292,10 @@ impl App {
         let downloads = DownloadStore::load(&storage.downloads_path());
         let passwords = PasswordVault::load(&storage.vault_path());
         let notes = NoteStore::load(&storage.notes_path());
-        let extensions = ExtensionStore::load(&storage.extensions_manifest_path());
+        let mut extensions = ExtensionStore::load(&storage.extensions_manifest_path());
+        if extensions.ensure_builtin_extensions(&storage.extensions_dir()) {
+            let _ = extensions.save(&storage.extensions_manifest_path());
+        }
         let mut ext_icons = HashMap::new();
         for ext in &extensions.items {
             if !ext.icon_path.is_empty() {
@@ -408,6 +421,9 @@ impl App {
         let ext_paths: Vec<String> = extensions.items.iter().filter(|e| e.enabled).map(|e| e.path.clone()).collect();
         let mut engine = WebViewManager::new(hwnd, storage.clone(), EngineConfig::from_app(&config, ext_paths));
         engine.set_bg_color(theme.window_bg.0, theme.window_bg.1, theme.window_bg.2);
+        if let Some(ref wa) = webapp {
+            engine.set_webapp_scope_url(Some(wa.url.clone()));
+        }
 
         let pinned_ext_indices: Vec<usize> = extensions
             .items
@@ -470,6 +486,9 @@ impl App {
             let _ = SetTimer(Some(hwnd), TIMER_EMBER, 15_000, None);
         }
 
+        if !is_webapp {
+            let _ = default_browser::heal_registration_if_stale(!storage.portable);
+        }
         let (is_browser_registered, is_default_browser) = default_browser::status();
         let mut app = Box::new(App {
             hwnd,
@@ -497,11 +516,17 @@ impl App {
             bm_clipboard: None,
             bm_ctx_anchor_screen: (0, 0),
             tooltip_wnd: TooltipWindow::new(hwnd),
+            toast_wnd: ToastWindow::new(hwnd),
             tab_preview_wnd: TabPreviewWindow::new(hwnd),
             preview_pending_tab: None,
             preview_capture_tab_id: None,
             omni_pick_slot: { let s = Rc::new(RefCell::new(None)); s },
             omni_dropdown: None,
+            omni_updating_text: false,
+            omni_typed_query: String::new(),
+            omni_suggest_seq: 0,
+            omni_remote_query: String::new(),
+            omni_remote_suggestions: Vec::new(),
             webapp: webapp.clone(),
             engine,
             assets,
@@ -539,6 +564,7 @@ impl App {
             media_status: "Ready — controls apply to active tab.".to_string(),
             async_queue: Arc::new(Mutex::new(VecDeque::new())),
             popup_result: Rc::new(RefCell::new(None)),
+            active_popup_hwnd: None,
             single_instance,
             account,
             account_avatar_img,
@@ -888,6 +914,9 @@ impl App {
     }
 
     fn remove_extension_safe(&mut self, index: usize) {
+        if self.extensions.items.get(index).map(|e| e.builtin).unwrap_or(false) {
+            return;
+        }
         if let Some(ext) = self.extensions.remove(index) {
             self.engine.remove_extension_live(&ext.path);
             // Jangan pernah menghapus folder unpacked eksternal milik pengguna!
@@ -925,14 +954,14 @@ impl App {
         if self.vtab_scroll > self.vtab_max_scroll { self.vtab_scroll = self.vtab_max_scroll; }
         unsafe {
             let show_edit = self.welcome_tour.is_none() && !self.fullscreen && !self.layout.webapp_mode && self.layout.header_bar.bottom > 0;
-            let _ = ShowWindow(self.edit_hwnd, if show_edit { SW_SHOW } else { windows::Win32::UI::WindowsAndMessaging::SW_HIDE });
+            let _ = ShowWindow(self.edit_hwnd, if show_edit { SW_SHOWNOACTIVATE } else { windows::Win32::UI::WindowsAndMessaging::SW_HIDE });
             let _ = SetWindowPos(self.edit_hwnd, None, self.layout.edit.left, self.layout.edit.top, (self.layout.edit.right - self.layout.edit.left).max(20), (self.layout.edit.bottom - self.layout.edit.top).max(16), SWP_NOZORDER | SWP_NOACTIVATE);
 
             let show_start_edit = self.welcome_tour.is_none()
                 && !self.layout.webapp_mode
                 && is_newtab_url(&self.tabs.active().url)
                 && self.layout.start_search_edit.right > self.layout.start_search_edit.left;
-            let _ = ShowWindow(self.start_edit_hwnd, if show_start_edit { SW_SHOW } else { windows::Win32::UI::WindowsAndMessaging::SW_HIDE });
+            let _ = ShowWindow(self.start_edit_hwnd, if show_start_edit { SW_SHOWNOACTIVATE } else { windows::Win32::UI::WindowsAndMessaging::SW_HIDE });
             if show_start_edit {
                 let _ = SetWindowPos(
                     self.start_edit_hwnd,
@@ -1190,7 +1219,24 @@ impl App {
         self.invalidate();
     }
 
+    fn open_url_in_main_browser(&self, url: &str) {
+        if crate::instance::try_forward_url_to_existing(&self.storage.root, url) {
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = std::process::Command::new(exe);
+            if !url.is_empty() && !is_newtab_url(url) {
+                cmd.arg(url);
+            }
+            let _ = cmd.spawn();
+        }
+    }
+
     fn open_new_tab(&mut self, url: &str, is_private: bool) {
+        if self.webapp.is_some() {
+            self.open_url_in_main_browser(url);
+            return;
+        }
         if self.welcome_tour.is_some() {
             self.close_welcome_tour(true);
         }
@@ -1207,6 +1253,7 @@ impl App {
             self.tabs.active_mut().title = tr(self.lang, if is_private { "ember_tab" } else { "new_tab" }).into();
             unsafe { let _ = SetWindowTextW(self.start_edit_hwnd, w!("")); }
         }
+        self.zoom_pct = self.tabs.active().zoom_pct;
         self.update_layout();
         self.sync_omnibox_text_force();
         if is_internal_url(url) {
@@ -1227,6 +1274,7 @@ impl App {
             self.tab_favicon_pngs.remove(&removed_id);
             self.tab_previews.remove(&removed_id);
             self.engine.close_tab(removed_id);
+            self.zoom_pct = self.tabs.active().zoom_pct;
             self.update_layout();
             self.sync_active_webview_visibility();
             self.sync_omnibox_text_force();
@@ -1251,6 +1299,7 @@ impl App {
         if self.tabs.activate(index) {
             self.page_scroll = 0;
             self.page_hover_idx = None;
+            self.zoom_pct = self.tabs.active().zoom_pct;
             if is_settings_url(&self.tabs.active().url) {
                 self.refresh_default_browser_status();
             }
@@ -1335,7 +1384,10 @@ impl App {
     }
 
     fn hide_overlays(&mut self) {
-        unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_TAB_PREVIEW); }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TAB_PREVIEW);
+            let _ = KillTimer(Some(self.hwnd), TIMER_OMNI_SUGGEST);
+        }
         self.preview_pending_tab = None;
         if let Some(ref mut tt) = self.tooltip_wnd { tt.hide(); }
         if let Some(ref mut pw) = self.tab_preview_wnd { pw.hide(); }
@@ -1444,16 +1496,110 @@ impl App {
         }
     }
 
-    fn refresh_omni_suggestions(&mut self) {
+    fn all_bookmarks_snapshot(&self) -> Vec<(String, String, String)> {
+        self.bookmarks
+            .items
+            .iter()
+            .map(|b| (b.folder.clone(), b.title.clone(), b.url.clone()))
+            .collect()
+    }
+
+    fn find_inline_autofill(&self, typed: &str) -> Option<(String, OmniSuggestion)> {
+        let trimmed = typed.trim();
+        if trimmed.is_empty() || trimmed.contains(' ') {
+            return None;
+        }
+        let host_of = |u: &str| crate::blocker::extract_host(u).unwrap_or("").to_string();
+        for bm in &self.bookmarks.items {
+            if let Some(completed) = match_host_prefix(trimmed, &bm.url) {
+                return Some((
+                    completed,
+                    OmniSuggestion {
+                        kind: OmniItemKind::Bookmark,
+                        title: bm.title.clone(),
+                        url: bm.url.clone(),
+                        host: host_of(&bm.url),
+                    },
+                ));
+            }
+        }
+        for h in &self.history.items {
+            if let Some(completed) = match_host_prefix(trimmed, &h.url) {
+                return Some((
+                    completed,
+                    OmniSuggestion {
+                        kind: OmniItemKind::History,
+                        title: h.title.clone(),
+                        url: h.url.clone(),
+                        host: host_of(&h.url),
+                    },
+                ));
+            }
+        }
+        None
+    }
+
+    fn refresh_omni_suggestions(&mut self, allow_autofill: bool) {
+        if self.omni_updating_text {
+            return;
+        }
         if !self.edit_focused || !self.config.autocomplete_address || self.webapp.is_some() {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_OMNI_SUGGEST); }
             if let Some(ref mut od) = self.omni_dropdown { od.hide(); }
             return;
         }
-        let query = self.read_omnibox_text();
-        let q = query.trim().to_ascii_lowercase();
+        let raw_edit = self.read_omnibox_text();
+        let typed = if allow_autofill {
+            self.omni_typed_query = raw_edit.clone();
+            raw_edit
+        } else {
+            self.omni_typed_query.clone()
+        };
+        let q = typed.trim().to_ascii_lowercase();
         let mut items: Vec<OmniSuggestion> = Vec::new();
         let mut seen_urls: HashSet<String> = HashSet::new();
+        let mut initial_selected: Option<usize> = None;
         let host_of = |u: &str| crate::blocker::extract_host(u).unwrap_or("").to_string();
+
+        // 0. Firefox-style inline URL autofill when cursor is at the end
+        if allow_autofill && !q.is_empty() && !EDIT_SUPPRESS_AUTOFILL.with(|c| c.get()) {
+            let mut sel_start: u32 = 0;
+            let mut sel_end: u32 = 0;
+            unsafe {
+                SendMessageW(
+                    self.edit_hwnd,
+                    EM_GETSEL,
+                    Some(WPARAM(&mut sel_start as *mut u32 as usize)),
+                    Some(LPARAM(&mut sel_end as *mut u32 as isize)),
+                );
+            }
+            let typed_u16_len = typed.encode_utf16().count() as u32;
+            if sel_start == sel_end && sel_end == typed_u16_len {
+                if let Some((completed, top_item)) = self.find_inline_autofill(&typed) {
+                    let comp_u16_len = completed.encode_utf16().count() as u32;
+                    self.omni_updating_text = true;
+                    unsafe {
+                        let _ = SetWindowTextW(self.edit_hwnd, &HSTRING::from(&completed));
+                        SendMessageW(
+                            self.edit_hwnd,
+                            EM_SETSEL,
+                            Some(WPARAM(typed_u16_len as usize)),
+                            Some(LPARAM(comp_u16_len as isize)),
+                        );
+                    }
+                    self.omni_updating_text = false;
+                    seen_urls.insert(top_item.url.to_ascii_lowercase());
+                    items.push(top_item);
+                    initial_selected = Some(0);
+                }
+            }
+        } else if !allow_autofill && !q.is_empty() {
+            if let Some((_, top_item)) = self.find_inline_autofill(&typed) {
+                seen_urls.insert(top_item.url.to_ascii_lowercase());
+                items.push(top_item);
+                initial_selected = Some(0);
+            }
+        }
 
         // 1. Open tabs (Switch to Tab)
         if !q.is_empty() {
@@ -1471,14 +1617,14 @@ impl App {
                             host: host_of(&t.url),
                         });
                     }
-                    if items.len() >= 2 { break; }
+                    if items.len() >= 3 { break; }
                 }
             }
         }
 
         // 2. Bookmarks
         for bm in &self.bookmarks.items {
-            if items.len() >= 8 { break; }
+            if items.len() >= 4 { break; }
             let matches = q.is_empty()
                 || bm.title.to_ascii_lowercase().contains(&q)
                 || bm.url.to_ascii_lowercase().contains(&q);
@@ -1495,7 +1641,7 @@ impl App {
 
         // 3. History (newest first)
         for h in &self.history.items {
-            if items.len() >= 8 { break; }
+            if items.len() >= (if q.is_empty() { 8 } else { 5 }) { break; }
             let matches = q.is_empty()
                 || h.title.to_ascii_lowercase().contains(&q)
                 || h.url.to_ascii_lowercase().contains(&q);
@@ -1509,14 +1655,36 @@ impl App {
             }
         }
 
-        // 4. Search suggestion for typed text
-        if !q.is_empty() {
+        // 4. Live search suggestions (OpenSearch) or fallback Search row
+        let mut added_remote = false;
+        if !q.is_empty() && self.omni_remote_query == q && !self.omni_remote_suggestions.is_empty() {
+            for sug in &self.omni_remote_suggestions {
+                if items.len() >= 9 { break; }
+                items.push(OmniSuggestion {
+                    kind: OmniItemKind::Search,
+                    title: sug.clone(),
+                    url: sug.clone(),
+                    host: String::new(),
+                });
+                added_remote = true;
+            }
+        }
+        if !q.is_empty() && !added_remote && items.len() < 9 {
             items.push(OmniSuggestion {
                 kind: OmniItemKind::Search,
-                title: format!("{} \"{}\"", tr(self.lang, "search_for_prefix"), query.trim()),
-                url: query.trim().to_string(),
+                title: format!("{} \"{}\"", tr(self.lang, "search_for_prefix"), typed.trim()),
+                url: typed.trim().to_string(),
                 host: String::new(),
             });
+        }
+
+        // Schedule remote suggestion fetch when query changes
+        if q.len() >= 2 && !q.contains("://") && !q.starts_with("kryon://") {
+            if self.omni_remote_query != q {
+                unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_OMNI_SUGGEST, 140, None); }
+            }
+        } else {
+            unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_OMNI_SUGGEST); }
         }
 
         if items.is_empty() {
@@ -1532,7 +1700,7 @@ impl App {
         let anchor = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
         let eff_dpi = self.effective_dpi();
         if let Some(ref mut od) = self.omni_dropdown {
-            od.update(anchor, items, eff_dpi, self.theme, self.lang);
+            od.update(anchor, items, initial_selected, eff_dpi, self.theme, self.lang);
         }
     }
 
@@ -1566,6 +1734,7 @@ impl App {
                 }
             }
         }
+        let all_bookmarks = self.all_bookmarks_snapshot();
         self.open_popup_at(
             &anchor_rc,
             false,
@@ -1574,6 +1743,7 @@ impl App {
                 folder_path: folder_path.to_string(),
                 subfolders,
                 bookmarks: direct_bms,
+                all_bookmarks,
             },
         );
     }
@@ -1586,12 +1756,25 @@ impl App {
         self.invalidate();
     }
 
+    fn set_active_tab_zoom(&mut self, pct: u32) {
+        let clamped = pct.clamp(25, 500);
+        let tab_id = self.tabs.active().id;
+        self.tabs.active_mut().zoom_pct = clamped;
+        self.zoom_pct = clamped;
+        self.engine.set_zoom(tab_id, clamped as f64 / 100.0);
+        crate::popup::update_popup_zoom(self.active_popup_hwnd, clamped);
+        self.update_layout();
+        self.invalidate();
+    }
+
     fn open_popup_at(&mut self, rc: &RECT, align_right: bool, open_upward: bool, kind: PopupKind) {
         self.hide_overlays();
         let mut pt = POINT { x: if align_right { rc.right } else { rc.left }, y: if open_upward { rc.top - 4 } else { rc.bottom + 4 } };
         unsafe { let _ = ClientToScreen(self.hwnd, &mut pt); }
         let ram = current_app_memory_mb().round() as u32;
-        show_popup(self.hwnd, pt.x, pt.y, align_right, open_upward, kind, self.effective_dpi(), self.theme, self.lang, &self.config, &self.extensions, self.zoom_pct, ram, Rc::clone(&self.popup_result));
+        let z = self.tabs.active().zoom_pct;
+        self.zoom_pct = z;
+        self.active_popup_hwnd = show_popup(self.hwnd, pt.x, pt.y, align_right, open_upward, kind, self.effective_dpi(), self.theme, self.lang, &self.config, &self.extensions, z, ram, Rc::clone(&self.popup_result));
     }
 
     fn handle_popup_action(&mut self) {
@@ -1613,9 +1796,15 @@ impl App {
             PopupAction::NewTab => self.open_new_tab(INTERNAL_NEWTAB, false),
             PopupAction::NewPrivateWindow | PopupAction::NewEmberTab => self.open_new_tab(INTERNAL_NEWTAB, true),
             PopupAction::ReopenClosedTab => self.handle_shortcut(b'T' as u32, true, true, false),
-            PopupAction::ZoomOut => { self.zoom_pct = self.zoom_pct.saturating_sub(10).max(50); self.engine.set_zoom(self.tabs.active().id, self.zoom_pct as f64 / 100.0); }
-            PopupAction::ZoomReset => { self.zoom_pct = 100; self.engine.set_zoom(self.tabs.active().id, 1.0); }
-            PopupAction::ZoomIn => { self.zoom_pct = (self.zoom_pct + 10).min(200); self.engine.set_zoom(self.tabs.active().id, self.zoom_pct as f64 / 100.0); }
+            PopupAction::ZoomOut => {
+                let next = crate::tab::step_zoom_pct(self.tabs.active().zoom_pct, false);
+                self.set_active_tab_zoom(next);
+            }
+            PopupAction::ZoomReset => self.set_active_tab_zoom(100),
+            PopupAction::ZoomIn => {
+                let next = crate::tab::step_zoom_pct(self.tabs.active().zoom_pct, true);
+                self.set_active_tab_zoom(next);
+            }
             PopupAction::ToggleFullscreen => self.toggle_fullscreen(),
             PopupAction::OpenTranslate => self.open_panel(PanelTab::Translate),
             PopupAction::ToggleReaderMode => {
@@ -2007,6 +2196,7 @@ impl App {
                 }
             }
             PopupAction::WebInspect(tid) => self.engine.open_devtools(tid),
+            PopupAction::PopupScroll(_) => {}
         }
         self.invalidate();
     }
@@ -2035,6 +2225,7 @@ impl App {
             options_page: meta.options_page,
             runtime_id: String::new(),
             is_unpacked: true,
+            builtin: false,
         };
         let epath = ext.path.clone();
         self.extensions.add_or_replace(ext);
@@ -2471,6 +2662,11 @@ impl App {
         const VK_LEFT: u32 = 0x25;
         const VK_RIGHT: u32 = 0x27;
         const VK_OEM_COMMA: u32 = 0xBC;
+        const VK_OEM_PLUS: u32 = 0xBB;
+        const VK_ADD: u32 = 0x6B;
+        const VK_OEM_MINUS: u32 = 0xBD;
+        const VK_SUBTRACT: u32 = 0x6D;
+        const VK_NUMPAD0: u32 = 0x60;
 
         if vk == VK_F11 { self.toggle_fullscreen(); return; }
         if vk == VK_F12 { self.engine.open_devtools(self.tabs.active().id); return; }
@@ -2487,8 +2683,26 @@ impl App {
         if alt && vk == VK_RIGHT { self.engine.go_forward(self.tabs.active().id); return; }
         if !ctrl { return; }
 
+        if !is_internal_url(&self.tabs.active().url) {
+            if vk == VK_OEM_PLUS || vk == VK_ADD {
+                let next = crate::tab::step_zoom_pct(self.tabs.active().zoom_pct, true);
+                self.set_active_tab_zoom(next);
+                return;
+            }
+            if vk == VK_OEM_MINUS || vk == VK_SUBTRACT {
+                let next = crate::tab::step_zoom_pct(self.tabs.active().zoom_pct, false);
+                self.set_active_tab_zoom(next);
+                return;
+            }
+            if vk == b'0' as u32 || vk == VK_NUMPAD0 {
+                self.set_active_tab_zoom(100);
+                return;
+            }
+        }
+
         if vk == VK_TAB {
             if shift { self.tabs.prev_tab(); } else { self.tabs.next_tab(); }
+            self.zoom_pct = self.tabs.active().zoom_pct;
             self.update_layout();
             self.sync_active_webview_visibility(); self.sync_omnibox_text_force(); self.update_window_title(); self.invalidate();
             return;
@@ -2499,6 +2713,7 @@ impl App {
             b'T' if shift => {
                 if let Some(id) = self.tabs.reopen_closed() {
                     let (url, is_private) = (self.tabs.active().url.clone(), self.tabs.active().is_private);
+                    self.zoom_pct = self.tabs.active().zoom_pct;
                     self.update_layout();
                     if is_internal_url(&url) {
                         self.engine.hide_all();
@@ -2689,6 +2904,13 @@ impl App {
                         }
                     }
                 }
+                AsyncResult::OmniSuggestions { seq, query, suggestions } => {
+                    if self.edit_focused && seq == self.omni_suggest_seq {
+                        self.omni_remote_query = query;
+                        self.omni_remote_suggestions = suggestions;
+                        self.refresh_omni_suggestions(false);
+                    }
+                }
             }
         }
         self.invalidate();
@@ -2769,6 +2991,17 @@ impl App {
                         self.engine.navigate_extension_popup(&url);
                     }
                 }
+                WebViewEvent::ExtensionLoadFailed { path, message } => {
+                    let norm = crate::extensions::normalize_path_key(&path);
+                    let name = self
+                        .extensions
+                        .items
+                        .iter()
+                        .find(|e| crate::extensions::normalize_path_key(&e.path) == norm)
+                        .map(|e| e.name.clone())
+                        .unwrap_or_else(|| "Extension".to_string());
+                    self.show_toast(&format!("{name} failed to load: {message}"), ToastKind::Error);
+                }
                 WebViewEvent::ExtPopupCloseRequested => {
                     self.close_extension_popup();
                 }
@@ -2806,6 +3039,20 @@ impl App {
                     if act { need_title = true; } need_paint = true;
                 }
                 WebViewEvent::HistoryChanged { tab_id, can_go_back, can_go_forward } => { if let Some(t) = self.tabs.by_id_mut(tab_id) { t.can_go_back = can_go_back; t.can_go_forward = can_go_forward; } need_paint = true; }
+                WebViewEvent::ZoomFactorChanged { tab_id, zoom_pct } => {
+                    if let Some(t) = self.tabs.by_id_mut(tab_id) {
+                        t.zoom_pct = zoom_pct;
+                    }
+                    if tab_id == self.tabs.active().id {
+                        let prev = self.zoom_pct;
+                        self.zoom_pct = zoom_pct;
+                        crate::popup::update_popup_zoom(self.active_popup_hwnd, zoom_pct);
+                        if (prev == 100) != (zoom_pct == 100) || (prev >= 100) != (zoom_pct >= 100) {
+                            self.update_layout();
+                        }
+                        need_paint = true;
+                    }
+                }
                 WebViewEvent::NewTabRequested { url, is_private } => self.open_new_tab(&url, is_private),
                 WebViewEvent::AdBlocked { tab_id } => { self.total_blocked_session += 1; if let Some(t) = self.tabs.by_id_mut(tab_id) { t.blocked_count = t.blocked_count.saturating_add(1); } need_paint = true; }
                 WebViewEvent::AudioStateChanged { tab_id, playing, muted } => { if let Some(t) = self.tabs.by_id_mut(tab_id) { t.is_playing_audio = playing; t.is_muted = muted; } need_paint = true; }
@@ -3084,9 +3331,40 @@ impl App {
     }
 
     fn show_toast(&mut self, msg: &str, kind: ToastKind) {
-        self.toast_msg = Some((msg.replace('\n', "  "), kind));
-        unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_TOAST, 3_600, None); }
+        let cleaned = msg.replace('\n', "  ");
+        let compact: String = if cleaned.chars().count() > 220 {
+            let mut s: String = cleaned.chars().take(217).collect();
+            s.push_str("...");
+            s
+        } else {
+            cleaned
+        };
+        self.toast_msg = Some((compact, kind));
+        let duration_ms = match kind {
+            ToastKind::Error => 5_000,
+            ToastKind::Warning => 4_200,
+            _ => 3_600,
+        };
+        unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_TOAST, duration_ms, None); }
+        self.sync_toast_window();
         self.invalidate();
+    }
+
+    fn sync_toast_window(&mut self) {
+        let eff_dpi = self.effective_dpi();
+        if let Some(ref mut tw) = self.toast_wnd {
+            if let Some((ref msg, kind)) = self.toast_msg {
+                tw.show(self.hwnd, self.layout.width, self.layout.height, msg, kind, eff_dpi, self.theme);
+            } else {
+                tw.hide();
+            }
+        }
+    }
+
+    fn hide_toast_window(&mut self) {
+        if let Some(ref mut tw) = self.toast_wnd {
+            tw.hide();
+        }
     }
 
     fn show_notice(&mut self, msg: &str) {
@@ -3397,8 +3675,10 @@ impl App {
                             }
                         }
 
-                        if let Some((ref msg, kind)) = self.toast_msg {
-                            paint_toast(buf.hdc(), &canvas, &self.assets, self.layout.width, self.layout.height, msg, kind, eff_dpi, &self.theme);
+                        if self.toast_wnd.is_none() {
+                            if let Some((ref msg, kind)) = self.toast_msg {
+                                paint_toast(buf.hdc(), &canvas, &self.assets, self.layout.width, self.layout.height, msg, kind, eff_dpi, &self.theme);
+                            }
                         }
                     }
                 }
@@ -3521,6 +3801,7 @@ impl App {
                 self.update_layout();
                 self.invalidate();
             }
+            HitTarget::ZoomPill => self.set_active_tab_zoom(100),
             HitTarget::AddToTaskbar => {
                 let (tab_id, url, title) = {
                     let t = self.tabs.active();
@@ -3548,9 +3829,7 @@ impl App {
             }
             HitTarget::OpenInMainBrowser => {
                 let url = self.tabs.active().url.clone();
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).arg(&url).spawn();
-                }
+                self.open_url_in_main_browser(&url);
             }
             HitTarget::BookmarkStar => self.toggle_bookmark_active(),
             HitTarget::QuickTranslateBtn => self.engine.execute_script(self.tabs.active().id, GET_SELECTION_JS, ScriptTag::TranslateSelection),
@@ -3559,6 +3838,29 @@ impl App {
                 if let Some((name, rc)) = self.layout.bookmark_folders.get(i).cloned() {
                     self.bm_folder_anchor_rc = Some(rc);
                     self.open_bookmark_folder_popup(&name, rc);
+                }
+            }
+            HitTarget::BookmarkOverflow => {
+                let btn_rc = self.layout.bookmark_overflow_btn;
+                if btn_rc.right > btn_rc.left && !self.layout.bookmark_overflow_entries.is_empty() {
+                    let entries: Vec<(bool, String, String)> = self
+                        .layout
+                        .bookmark_overflow_entries
+                        .iter()
+                        .filter_map(|e| match e {
+                            BookmarkBarEntry::Folder(name) => Some((true, name.clone(), name.clone())),
+                            BookmarkBarEntry::Bookmark(idx) => self
+                                .bookmarks
+                                .items
+                                .get(*idx)
+                                .map(|bm| (false, bm.title.clone(), bm.url.clone())),
+                        })
+                        .collect();
+                    if !entries.is_empty() {
+                        let all_bookmarks = self.all_bookmarks_snapshot();
+                        self.bm_folder_anchor_rc = Some(btn_rc);
+                        self.open_popup_at(&btn_rc, true, false, PopupKind::BookmarkOverflow { entries, all_bookmarks });
+                    }
                 }
             }
             HitTarget::BookmarkItem(i) | HitTarget::StartBookmark(i) => { if let Some(bm) = self.bookmarks.items.get(i).cloned() { self.navigate_active(&bm.url); } }
@@ -3591,13 +3893,21 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         WM_KEYDOWN => {
             let vk = wparam.0 as u32;
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            if vk == 0x08 || vk == 0x2E || (ctrl && (vk == b'X' as u32 || vk == b'V' as u32)) {
+                EDIT_SUPPRESS_AUTOFILL.with(|c| c.set(true));
+            }
             if vk == VK_RETURN.0 as u32 { MAIN_HWND_FOR_EDIT.with(|c| { let _ = PostMessageW(Some(*c.borrow()), WM_APP_OMNIBOX_ENTER, WPARAM(0), LPARAM(0)); }); return LRESULT(0); }
             if vk == VK_ESCAPE.0 as u32 { MAIN_HWND_FOR_EDIT.with(|c| { let _ = PostMessageW(Some(*c.borrow()), WM_APP_OMNIBOX_ESCAPE, WPARAM(0), LPARAM(0)); }); return LRESULT(0); }
             if vk == 0x28 { MAIN_HWND_FOR_EDIT.with(|c| { let _ = PostMessageW(Some(*c.borrow()), WM_APP_OMNI_KEY_DOWN, WPARAM(0), LPARAM(0)); }); return LRESULT(0); }
             if vk == 0x26 { MAIN_HWND_FOR_EDIT.with(|c| { let _ = PostMessageW(Some(*c.borrow()), WM_APP_OMNI_KEY_UP, WPARAM(0), LPARAM(0)); }); return LRESULT(0); }
             if ctrl && vk == b'A' as u32 { SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1isize))); return LRESULT(0); }
         }
-        WM_CHAR => { if wparam.0 == 13 || wparam.0 == 27 || wparam.0 == 1 { return LRESULT(0); } }
+        WM_CHAR => {
+            if wparam.0 == 13 || wparam.0 == 27 || wparam.0 == 1 { return LRESULT(0); }
+            if wparam.0 >= 0x20 && wparam.0 != 0x7F {
+                EDIT_SUPPRESS_AUTOFILL.with(|c| c.set(false));
+            }
+        }
         _ => {}
     }
     CallWindowProcW(ORIG_EDIT_PROC.with(|c| *c.borrow()), hwnd, msg, wparam, lparam)
@@ -3674,8 +3984,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_SIZE => { app.hide_overlays(); app.close_extension_popup(); app.update_layout(); app.invalidate(); LRESULT(0) }
-        WM_MOVE => { app.hide_overlays(); app.close_extension_popup(); LRESULT(0) }
+        WM_SIZE => {
+            app.hide_overlays();
+            app.close_extension_popup();
+            app.update_layout();
+            if wparam.0 == 1 {
+                app.hide_toast_window();
+            } else {
+                app.sync_toast_window();
+            }
+            app.invalidate();
+            LRESULT(0)
+        }
+        WM_MOVE => {
+            app.hide_overlays();
+            app.close_extension_popup();
+            app.sync_toast_window();
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 app.hide_overlays();
@@ -3705,12 +4031,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if id == EDIT_ID {
                 if code == EN_SETFOCUS {
                     app.edit_focused = true;
-                    app.refresh_omni_suggestions();
+                    EDIT_SUPPRESS_AUTOFILL.with(|c| c.set(false));
+                    app.refresh_omni_suggestions(false);
                     app.invalidate();
-                } else if code == EN_CHANGE_CODE && app.edit_focused {
-                    app.refresh_omni_suggestions();
+                } else if code == EN_CHANGE_CODE && app.edit_focused && !app.omni_updating_text {
+                    app.refresh_omni_suggestions(true);
                 } else if code == EN_KILLFOCUS {
                     app.edit_focused = false;
+                    let _ = KillTimer(Some(hwnd), TIMER_OMNI_SUGGEST);
                     if let Some(ref mut od) = app.omni_dropdown { od.hide(); }
                     app.sync_omnibox_text();
                     app.invalidate();
@@ -3887,6 +4215,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let slice = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
                     let url = String::from_utf8_lossy(slice).trim().to_string();
                     if !url.is_empty() {
+                        if IsIconic(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(hwnd);
                         app.open_new_tab(&url, false);
                         return LRESULT(1);
                     }
@@ -3924,7 +4256,35 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if wparam.0 == TIMER_TOAST {
                 let _ = KillTimer(Some(hwnd), TIMER_TOAST);
                 app.toast_msg = None;
+                app.hide_toast_window();
                 app.invalidate();
+                return LRESULT(0);
+            }
+            if wparam.0 == TIMER_OMNI_SUGGEST {
+                let _ = KillTimer(Some(hwnd), TIMER_OMNI_SUGGEST);
+                if app.edit_focused {
+                    let q = app.omni_typed_query.trim().to_ascii_lowercase();
+                    if q.len() >= 2 && !q.contains("://") && !q.starts_with("kryon://") {
+                        app.omni_suggest_seq = app.omni_suggest_seq.wrapping_add(1);
+                        let seq = app.omni_suggest_seq;
+                        let engine = app.config.search_engine.clone();
+                        let queue = Arc::clone(&app.async_queue);
+                        let hwnd_raw = hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let suggestions = fetch_search_suggestions(&q, &engine);
+                            if let Ok(mut queue_g) = queue.lock() {
+                                queue_g.push_back(AsyncResult::OmniSuggestions {
+                                    seq,
+                                    query: q,
+                                    suggestions,
+                                });
+                            }
+                            unsafe {
+                                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_ASYNC_RESULT, WPARAM(0), LPARAM(0));
+                            }
+                        });
+                    }
+                }
                 return LRESULT(0);
             }
             if wparam.0 == TIMER_CLIPBOARD_CLEAR {
@@ -3993,7 +4353,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_OMNI_KEY_DOWN => {
             let visible = app.omni_dropdown.as_ref().map(|od| od.is_visible()).unwrap_or(false);
-            if !visible { app.refresh_omni_suggestions(); }
+            if !visible { app.refresh_omni_suggestions(false); }
             if let Some(ref mut od) = app.omni_dropdown { od.move_selection(1); }
             LRESULT(0)
         }
@@ -4054,12 +4414,94 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_SETFOCUS | WM_KILLFOCUS => { app.invalidate(); LRESULT(0) }
-        WM_CLOSE => { app.hide_overlays(); app.close_extension_popup(); app.save_state_on_close(); let _ = DestroyWindow(hwnd); LRESULT(0) }
+        WM_CLOSE => { app.hide_overlays(); app.hide_toast_window(); app.close_extension_popup(); app.save_state_on_close(); let _ = DestroyWindow(hwnd); LRESULT(0) }
         WM_DESTROY => {
             clear_window_app_properties(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn match_host_prefix(typed: &str, url: &str) -> Option<String> {
+    let t = typed.trim();
+    if t.is_empty() || t.contains(' ') || t.contains("://") || t.starts_with("kryon://") {
+        return None;
+    }
+    let host = crate::blocker::extract_host(url)?;
+    let t_low = t.to_ascii_lowercase();
+    let host_low = host.to_ascii_lowercase();
+    let candidate = if t_low.starts_with("www.") {
+        host_low.as_str()
+    } else {
+        host_low.strip_prefix("www.").unwrap_or(host_low.as_str())
+    };
+    if candidate.starts_with(&t_low) && candidate.len() > t_low.len() {
+        Some(format!("{t}{}/", &candidate[t_low.len()..]))
+    } else {
+        None
+    }
+}
+
+pub fn parse_opensearch_suggestions(body: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array().and_then(|a| a.get(1)).and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| v.as_str().map(str::trim))
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn fetch_search_suggestions(query: &str, search_engine: &str) -> Vec<String> {
+    let enc = crate::config::percent_encode(query);
+    let url = if search_engine.contains("duckduckgo.com") {
+        format!("https://duckduckgo.com/ac/?q={enc}&type=list")
+    } else if search_engine.contains("bing.com") {
+        format!("https://api.bing.com/osjson.aspx?query={enc}")
+    } else {
+        format!("https://suggestqueries.google.com/complete/search?client=firefox&q={enc}")
+    };
+    crate::http::http_get_text(&url)
+        .map(|body| parse_opensearch_suggestions(&body))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod omni_tests {
+    use super::*;
+
+    #[test]
+    fn matches_host_prefix_and_strips_www() {
+        assert_eq!(
+            match_host_prefix("memon", "https://memonotepad.com/notes").as_deref(),
+            Some("memonotepad.com/")
+        );
+        assert_eq!(
+            match_host_prefix("you", "https://www.youtube.com/watch?v=1").as_deref(),
+            Some("youtube.com/")
+        );
+        assert_eq!(
+            match_host_prefix("www.you", "https://www.youtube.com/").as_deref(),
+            Some("www.youtube.com/")
+        );
+        assert_eq!(match_host_prefix("my query", "https://example.com/"), None);
+        assert_eq!(match_host_prefix("kryon://", "kryon://settings"), None);
+    }
+
+    #[test]
+    fn parses_opensearch_json_suggestions() {
+        let sample = r#"["memon",["memonotepad","memonopoli artinya","memo notepad",""]]"#;
+        assert_eq!(
+            parse_opensearch_suggestions(sample),
+            vec!["memonotepad", "memonopoli artinya", "memo notepad"]
+        );
+        assert!(parse_opensearch_suggestions("invalid").is_empty());
     }
 }

@@ -4,7 +4,7 @@ use crate::extensions::ExtensionStore;
 use crate::gfx::{draw_text_centered, draw_text_ellipsis, Canvas, DoubleBuffer, GdiImage, GfxAssets};
 use crate::i18n::{tr, Lang};
 use crate::theme::{Rgb, Theme};
-use crate::ui::scale;
+use crate::ui::{scale, ToastKind};
 use crate::wallpaper::WALLPAPERS;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,8 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GW_OWNER, HTTRANSPARENT, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE,
     SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_APP,
     WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -39,6 +40,22 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_APP_POPUP_ACTION: u32 = WM_APP + 20;
 pub const WM_APP_CLOSE_EXT_POPUP: u32 = WM_APP + 21;
 pub const WM_APP_OMNI_PICK: u32 = WM_APP + 22;
+const WM_APP_POPUP_UPDATE_ZOOM: u32 = WM_APP + 51;
+
+pub fn update_popup_zoom(popup_hwnd: Option<HWND>, zoom_pct: u32) {
+    if let Some(h) = popup_hwnd {
+        unsafe {
+            if IsWindow(Some(h)).as_bool() {
+                let _ = PostMessageW(
+                    Some(h),
+                    WM_APP_POPUP_UPDATE_ZOOM,
+                    WPARAM(zoom_pct as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BookmarkContextTarget {
@@ -59,6 +76,13 @@ pub enum PopupKind {
         folder_path: String,
         subfolders: Vec<String>,
         bookmarks: Vec<(String, String)>,
+        all_bookmarks: Vec<(String, String, String)>,
+    },
+    BookmarkOverflow {
+        /// `(is_folder, display_title, folder_path_or_url)`
+        entries: Vec<(bool, String, String)>,
+        /// Full `(folder, title, url)` snapshot so hovering folders cascades instantaneously
+        all_bookmarks: Vec<(String, String, String)>,
     },
     BookmarkContext {
         target: BookmarkContextTarget,
@@ -201,6 +225,7 @@ pub enum PopupAction {
     WebReload(u64),
     WebViewSource(String),
     WebInspect(u64),
+    PopupScroll(i32),
 }
 
 struct HitItem {
@@ -231,10 +256,13 @@ struct PopupState {
     height: i32,
     hits: Vec<HitItem>,
     hover_idx: Option<usize>,
+    scroll_idx: usize,
     tracking: bool,
     child_sub: Option<HWND>,
+    child_sub_key: Option<String>,
     parent_popup: Option<HWND>,
     is_submenu: bool,
+    all_bookmarks: Vec<(String, String, String)>,
     result_slot: std::rc::Rc<RefCell<Option<PopupAction>>>,
 }
 
@@ -281,10 +309,17 @@ pub fn show_popup(
             (s(276), s(rows * 34 + 12 + 34 + 14))
         }
         PopupKind::BookmarkFolder { ref subfolders, ref bookmarks, .. } => {
-            let total = (subfolders.len() + bookmarks.len()).min(16);
-            let extra = if subfolders.len() + bookmarks.len() > 16 { 1 } else { 0 };
-            let header = 1;
-            (s(284), s((header + total.max(1) as i32 + extra) * 32 + 22))
+            let count = subfolders.len() + bookmarks.len();
+            let visible = count.min(16).max(1) as i32;
+            let scroll_bar = if count > 16 { 22 } else { 0 };
+            let footer = if count > 0 { 38 } else { 0 };
+            (s(310), s(34 + visible * 31 + scroll_bar + footer + 12))
+        }
+        PopupKind::BookmarkOverflow { ref entries, .. } => {
+            let count = entries.len();
+            let visible = count.min(16).max(1) as i32;
+            let scroll_bar = if count > 16 { 22 } else { 0 };
+            (s(310), s(visible * 31 + scroll_bar + 12))
         }
         PopupKind::BookmarkContext { ref target, .. } => {
             let h = match target {
@@ -387,6 +422,11 @@ pub fn show_popup(
             None
         };
 
+        let all_bookmarks = match kind {
+            PopupKind::BookmarkFolder { ref all_bookmarks, .. } => all_bookmarks.clone(),
+            PopupKind::BookmarkOverflow { ref all_bookmarks, .. } => all_bookmarks.clone(),
+            _ => Vec::new(),
+        };
         let snap = PopupSnapshot {
             kind,
             dpi,
@@ -409,10 +449,13 @@ pub fn show_popup(
             height: h,
             hits: Vec::new(),
             hover_idx: None,
+            scroll_idx: 0,
             tracking: false,
             child_sub: None,
+            child_sub_key: None,
             parent_popup: None,
             is_submenu: false,
+            all_bookmarks,
             result_slot,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -488,9 +531,24 @@ fn paint_popup(state: &mut PopupState) {
                             22 => canvas.icon_copy(icx, icy, sf(12), stroke, fg, 235),
                             _ => {}
                         }
-                        let right_pad = if right_txt.is_some() { s(108) } else if checked { s(28) } else { s(10) };
+                        let is_chevron = right_txt == Some("›");
+                        let right_pad = if is_chevron {
+                            s(28)
+                        } else if right_txt.is_some() {
+                            s(108)
+                        } else if checked {
+                            s(28)
+                        } else {
+                            s(10)
+                        };
                         draw_text_ellipsis(buf.hdc(), state.assets.font_ui_sm, label, RECT { left: rc.left + s(34), top: rc.top, right: rc.right - right_pad, bottom: rc.bottom }, th.text_primary);
-                        if let Some(rt) = right_txt {
+                        if is_chevron {
+                            let ccx = (rc.right - s(14)) as f32;
+                            let chev = sf(4);
+                            let ccol = if hov { th.text_primary } else { th.text_muted };
+                            canvas.draw_line(ccx - chev * 0.5, icy - chev, ccx + chev * 0.5, icy, stroke, ccol, 240);
+                            canvas.draw_line(ccx + chev * 0.5, icy, ccx - chev * 0.5, icy + chev, stroke, ccol, 240);
+                        } else if let Some(rt) = right_txt {
                             draw_text_ellipsis(buf.hdc(), state.assets.font_badge, rt, RECT { left: rc.right - s(102), top: rc.top, right: rc.right - s(10), bottom: rc.bottom }, th.text_muted);
                         } else if checked {
                             canvas.icon_check((rc.right - s(16)) as f32, icy, sf(11), stroke * 1.1, th.accent, 255);
@@ -570,16 +628,26 @@ fn paint_popup(state: &mut PopupState) {
                             let pill_rc = RECT { left: zx, top: y + s(1), right: zx + s(110), bottom: y + s(27) };
                             canvas.fill_round_rect(pill_rc.left as f32, pill_rc.top as f32, (pill_rc.right - pill_rc.left) as f32, (pill_rc.bottom - pill_rc.top) as f32, sf(13), th.card_bg, 255);
                             let zm_rc = RECT { left: zx, top: y + s(1), right: zx + s(30), bottom: y + s(27) };
+                            if state.hover_idx == Some(state.hits.len()) {
+                                canvas.fill_round_rect(zm_rc.left as f32, zm_rc.top as f32, (zm_rc.right - zm_rc.left) as f32, (zm_rc.bottom - zm_rc.top) as f32, sf(13), th.tab_hover_bg, 255);
+                            }
                             draw_text_centered(buf.hdc(), state.assets.font_ui_bold, "−", zm_rc, th.text_primary);
                             state.hits.push(HitItem { rect: zm_rc, action: PopupAction::ZoomOut });
                             let zr_rc = RECT { left: zx + s(30), top: y + s(1), right: zx + s(80), bottom: y + s(27) };
+                            if state.hover_idx == Some(state.hits.len()) {
+                                canvas.fill_round_rect(zr_rc.left as f32, zr_rc.top as f32, (zr_rc.right - zr_rc.left) as f32, (zr_rc.bottom - zr_rc.top) as f32, sf(6), th.tab_hover_bg, 255);
+                            }
                             draw_text_centered(buf.hdc(), state.assets.font_badge, &format!("{}%", state.snap.zoom_pct), zr_rc, th.text_primary);
                             state.hits.push(HitItem { rect: zr_rc, action: PopupAction::ZoomReset });
                             let zp_rc = RECT { left: zx + s(80), top: y + s(1), right: zx + s(110), bottom: y + s(27) };
+                            if state.hover_idx == Some(state.hits.len()) {
+                                canvas.fill_round_rect(zp_rc.left as f32, zp_rc.top as f32, (zp_rc.right - zp_rc.left) as f32, (zp_rc.bottom - zp_rc.top) as f32, sf(13), th.tab_hover_bg, 255);
+                            }
                             draw_text_centered(buf.hdc(), state.assets.font_ui_bold, "+", zp_rc, th.text_primary);
                             state.hits.push(HitItem { rect: zp_rc, action: PopupAction::ZoomIn });
                             let fs_rc = RECT { left: w - s(38), top: y + s(1), right: w - s(10), bottom: y + s(27) };
-                            canvas.fill_round_rect(fs_rc.left as f32, fs_rc.top as f32, (fs_rc.right - fs_rc.left) as f32, (fs_rc.bottom - fs_rc.top) as f32, sf(7), th.card_bg, 255);
+                            let fs_bg = if state.hover_idx == Some(state.hits.len()) { th.tab_hover_bg } else { th.card_bg };
+                            canvas.fill_round_rect(fs_rc.left as f32, fs_rc.top as f32, (fs_rc.right - fs_rc.left) as f32, (fs_rc.bottom - fs_rc.top) as f32, sf(7), fs_bg, 255);
                             draw_text_centered(buf.hdc(), state.assets.font_badge, "⛶", fs_rc, th.text_primary);
                             state.hits.push(HitItem { rect: fs_rc, action: PopupAction::ToggleFullscreen });
                             y += s(34);
@@ -737,51 +805,34 @@ fn paint_popup(state: &mut PopupState) {
                                 PopupAction::ImportFromHtml,
                             );
                         }
-                        PopupKind::BookmarkFolder { folder_path, subfolders, bookmarks } => {
-                            let hdr_label = folder_path.replace('/', " / ");
-                            draw_text_ellipsis(
-                                buf.hdc(),
-                                state.assets.font_badge,
-                                &hdr_label,
-                                RECT { left: s(14), top: y + s(4), right: w - s(12), bottom: y + s(26) },
-                                th.accent_warm,
-                            );
-                            y += s(28);
-                            sep(y);
-                            y += s(6);
-                            let mut shown = 0usize;
-                            for sub in subfolders {
-                                if shown >= 16 { break; }
-                                let full_sub = if folder_path.is_empty() { sub.clone() } else { format!("{folder_path}/{sub}") };
-                                add_row(
-                                    state,
-                                    y,
-                                    s(30),
-                                    sub,
-                                    Some("›"),
-                                    false,
-                                    12,
-                                    PopupAction::OpenBookmarkSubfolder(full_sub),
+                        PopupKind::BookmarkFolder { folder_path, subfolders, bookmarks, .. } => {
+                            if !state.is_submenu {
+                                let hdr_label = folder_path.replace('/', " / ");
+                                draw_text_ellipsis(
+                                    buf.hdc(),
+                                    state.assets.font_badge,
+                                    &hdr_label,
+                                    RECT { left: s(14), top: y + s(4), right: w - s(12), bottom: y + s(26) },
+                                    th.accent_warm,
                                 );
-                                y += s(32);
-                                shown += 1;
+                                y += s(28);
+                                sep(y);
+                                y += s(6);
+                            }
+                            let mut combined: Vec<(bool, String, String)> = Vec::with_capacity(subfolders.len() + bookmarks.len());
+                            for sub in subfolders {
+                                let full_sub = if folder_path.is_empty() { sub.clone() } else { format!("{folder_path}/{sub}") };
+                                combined.push((true, sub.clone(), full_sub));
                             }
                             for (title, url) in bookmarks {
-                                if shown >= 16 { break; }
-                                add_row(
-                                    state,
-                                    y,
-                                    s(30),
-                                    title,
-                                    None,
-                                    false,
-                                    4,
-                                    PopupAction::OpenBookmarkUrl(url.clone()),
-                                );
-                                y += s(32);
-                                shown += 1;
+                                combined.push((false, title.clone(), url.clone()));
                             }
-                            if shown == 0 {
+                            let max_vis = 16usize;
+                            let max_scroll = combined.len().saturating_sub(max_vis);
+                            if state.scroll_idx > max_scroll {
+                                state.scroll_idx = max_scroll;
+                            }
+                            if combined.is_empty() {
                                 draw_text_ellipsis(
                                     buf.hdc(),
                                     state.assets.font_ui_sm,
@@ -789,19 +840,141 @@ fn paint_popup(state: &mut PopupState) {
                                     RECT { left: s(14), top: y, right: w - s(14), bottom: y + s(28) },
                                     th.text_muted,
                                 );
-                                y += s(30);
+                            } else {
+                                for (is_folder, label, target) in combined.iter().skip(state.scroll_idx).take(max_vis) {
+                                    if *is_folder {
+                                        add_row(
+                                            state,
+                                            y,
+                                            s(30),
+                                            label,
+                                            Some("›"),
+                                            false,
+                                            12,
+                                            PopupAction::OpenBookmarkSubfolder(target.clone()),
+                                        );
+                                    } else {
+                                        add_row(
+                                            state,
+                                            y,
+                                            s(30),
+                                            label,
+                                            None,
+                                            false,
+                                            4,
+                                            PopupAction::OpenBookmarkUrl(target.clone()),
+                                        );
+                                    }
+                                    y += s(31);
+                                }
+                                if max_scroll > 0 {
+                                    let bar_y = y + s(2);
+                                    let bar_h = s(20);
+                                    let half_w = (w - pad * 2 - s(4)) / 2;
+                                    let up_rc = RECT { left: pad, top: bar_y, right: pad + half_w, bottom: bar_y + bar_h };
+                                    let dn_rc = RECT { left: up_rc.right + s(4), top: bar_y, right: w - pad, bottom: bar_y + bar_h };
+                                    let up_idx = state.hits.len();
+                                    let up_hov = state.scroll_idx > 0 && state.hover_idx == Some(up_idx);
+                                    if up_hov {
+                                        canvas.fill_round_rect(up_rc.left as f32, up_rc.top as f32, (up_rc.right - up_rc.left) as f32, bar_h as f32, sf(6), th.tab_hover_bg, 255);
+                                    }
+                                    let up_col = if state.scroll_idx == 0 { th.border } else if up_hov { th.text_primary } else { th.text_muted };
+                                    let ucx = (up_rc.left + up_rc.right) as f32 * 0.5;
+                                    let ucy = (up_rc.top + up_rc.bottom) as f32 * 0.5;
+                                    canvas.draw_line(ucx - sf(4), ucy + sf(2), ucx, ucy - sf(2), stroke, up_col, 240);
+                                    canvas.draw_line(ucx, ucy - sf(2), ucx + sf(4), ucy + sf(2), stroke, up_col, 240);
+                                    state.hits.push(HitItem { rect: up_rc, action: PopupAction::PopupScroll(-3) });
+
+                                    let dn_idx = state.hits.len();
+                                    let dn_hov = state.scroll_idx < max_scroll && state.hover_idx == Some(dn_idx);
+                                    if dn_hov {
+                                        canvas.fill_round_rect(dn_rc.left as f32, dn_rc.top as f32, (dn_rc.right - dn_rc.left) as f32, bar_h as f32, sf(6), th.tab_hover_bg, 255);
+                                    }
+                                    let dn_col = if state.scroll_idx >= max_scroll { th.border } else if dn_hov { th.text_primary } else { th.text_muted };
+                                    let dcx = (dn_rc.left + dn_rc.right) as f32 * 0.5;
+                                    let dcy = (dn_rc.top + dn_rc.bottom) as f32 * 0.5;
+                                    canvas.draw_line(dcx - sf(4), dcy - sf(2), dcx, dcy + sf(2), stroke, dn_col, 240);
+                                    canvas.draw_line(dcx, dcy + sf(2), dcx + sf(4), dcy - sf(2), stroke, dn_col, 240);
+                                    state.hits.push(HitItem { rect: dn_rc, action: PopupAction::PopupScroll(3) });
+                                    y += bar_h + s(2);
+                                }
+                                y += s(4);
+                                sep(y);
+                                y += s(4);
+                                add_row(state, y, s(30), "Open All in Tabs", None, false, 0, PopupAction::BmOpenAll(folder_path.clone()));
                             }
-                            if subfolders.len() + bookmarks.len() > 16 {
-                                add_row(
-                                    state,
-                                    y,
-                                    s(30),
-                                    tr(lang, "view_all_bookmarks"),
-                                    None,
-                                    false,
-                                    4,
-                                    PopupAction::OpenBookmarksPanel,
+                        }
+                        PopupKind::BookmarkOverflow { entries, .. } => {
+                            let max_vis = 16usize;
+                            let max_scroll = entries.len().saturating_sub(max_vis);
+                            if state.scroll_idx > max_scroll {
+                                state.scroll_idx = max_scroll;
+                            }
+                            if entries.is_empty() {
+                                draw_text_ellipsis(
+                                    buf.hdc(),
+                                    state.assets.font_ui_sm,
+                                    tr(lang, "empty_folder"),
+                                    RECT { left: s(14), top: y, right: w - s(14), bottom: y + s(28) },
+                                    th.text_muted,
                                 );
+                            } else {
+                                for (is_folder, label, target) in entries.iter().skip(state.scroll_idx).take(max_vis) {
+                                    if *is_folder {
+                                        add_row(
+                                            state,
+                                            y,
+                                            s(30),
+                                            label,
+                                            Some("›"),
+                                            false,
+                                            12,
+                                            PopupAction::OpenBookmarkSubfolder(target.clone()),
+                                        );
+                                    } else {
+                                        add_row(
+                                            state,
+                                            y,
+                                            s(30),
+                                            label,
+                                            None,
+                                            false,
+                                            4,
+                                            PopupAction::OpenBookmarkUrl(target.clone()),
+                                        );
+                                    }
+                                    y += s(31);
+                                }
+                                if max_scroll > 0 {
+                                    let bar_y = y + s(2);
+                                    let bar_h = s(20);
+                                    let half_w = (w - pad * 2 - s(4)) / 2;
+                                    let up_rc = RECT { left: pad, top: bar_y, right: pad + half_w, bottom: bar_y + bar_h };
+                                    let dn_rc = RECT { left: up_rc.right + s(4), top: bar_y, right: w - pad, bottom: bar_y + bar_h };
+                                    let up_idx = state.hits.len();
+                                    let up_hov = state.scroll_idx > 0 && state.hover_idx == Some(up_idx);
+                                    if up_hov {
+                                        canvas.fill_round_rect(up_rc.left as f32, up_rc.top as f32, (up_rc.right - up_rc.left) as f32, bar_h as f32, sf(6), th.tab_hover_bg, 255);
+                                    }
+                                    let up_col = if state.scroll_idx == 0 { th.border } else if up_hov { th.text_primary } else { th.text_muted };
+                                    let ucx = (up_rc.left + up_rc.right) as f32 * 0.5;
+                                    let ucy = (up_rc.top + up_rc.bottom) as f32 * 0.5;
+                                    canvas.draw_line(ucx - sf(4), ucy + sf(2), ucx, ucy - sf(2), stroke, up_col, 240);
+                                    canvas.draw_line(ucx, ucy - sf(2), ucx + sf(4), ucy + sf(2), stroke, up_col, 240);
+                                    state.hits.push(HitItem { rect: up_rc, action: PopupAction::PopupScroll(-3) });
+
+                                    let dn_idx = state.hits.len();
+                                    let dn_hov = state.scroll_idx < max_scroll && state.hover_idx == Some(dn_idx);
+                                    if dn_hov {
+                                        canvas.fill_round_rect(dn_rc.left as f32, dn_rc.top as f32, (dn_rc.right - dn_rc.left) as f32, bar_h as f32, sf(6), th.tab_hover_bg, 255);
+                                    }
+                                    let dn_col = if state.scroll_idx >= max_scroll { th.border } else if dn_hov { th.text_primary } else { th.text_muted };
+                                    let dcx = (dn_rc.left + dn_rc.right) as f32 * 0.5;
+                                    let dcy = (dn_rc.top + dn_rc.bottom) as f32 * 0.5;
+                                    canvas.draw_line(dcx - sf(4), dcy - sf(2), dcx, dcy + sf(2), stroke, dn_col, 240);
+                                    canvas.draw_line(dcx, dcy + sf(2), dcx + sf(4), dcy - sf(2), stroke, dn_col, 240);
+                                    state.hits.push(HitItem { rect: dn_rc, action: PopupAction::PopupScroll(3) });
+                                }
                             }
                         }
                         PopupKind::BookmarkContext { target, has_clipboard } => {
@@ -1157,11 +1330,178 @@ fn paint_popup(state: &mut PopupState) {
 }
 
 unsafe fn close_child_submenu(state: &mut PopupState) {
+    state.child_sub_key = None;
     if let Some(sub) = state.child_sub.take() {
         if IsWindow(Some(sub)).as_bool() {
             let _ = DestroyWindow(sub);
         }
     }
+}
+
+unsafe fn destroy_popup_root(hwnd: HWND, state: &mut PopupState) {
+    let mut root = hwnd;
+    let mut cur = state.parent_popup;
+    for _ in 0..8 {
+        let Some(p) = cur else { break };
+        if !IsWindow(Some(p)).as_bool() {
+            break;
+        }
+        root = p;
+        let ptr = GetWindowLongPtrW(p, GWLP_USERDATA) as *const PopupState;
+        if ptr.is_null() {
+            break;
+        }
+        cur = (*ptr).parent_popup;
+    }
+    if root == hwnd {
+        close_child_submenu(state);
+        let _ = DestroyWindow(hwnd);
+    } else if IsWindow(Some(root)).as_bool() {
+        let _ = DestroyWindow(root);
+    }
+}
+
+unsafe fn is_descendant_popup(state: &PopupState, target: HWND) -> bool {
+    let mut cur = state.child_sub;
+    for _ in 0..8 {
+        let Some(sub) = cur else { return false };
+        if sub == target {
+            return true;
+        }
+        if !IsWindow(Some(sub)).as_bool() {
+            return false;
+        }
+        let ptr = GetWindowLongPtrW(sub, GWLP_USERDATA) as *const PopupState;
+        if ptr.is_null() {
+            return false;
+        }
+        cur = (*ptr).child_sub;
+    }
+    false
+}
+
+unsafe fn open_bookmark_folder_submenu(state: &mut PopupState, row_rect: RECT, folder_path: &str) {
+    if state.child_sub_key.as_deref() == Some(folder_path) {
+        if let Some(sub) = state.child_sub {
+            if IsWindow(Some(sub)).as_bool() {
+                return;
+            }
+        }
+    }
+    close_child_submenu(state);
+
+    let mut subfolders: Vec<String> = Vec::new();
+    let mut bookmarks: Vec<(String, String)> = Vec::new();
+    let prefix = if folder_path.is_empty() {
+        String::new()
+    } else {
+        format!("{folder_path}/")
+    };
+    for (f_raw, title, url) in &state.all_bookmarks {
+        let f = f_raw.trim();
+        if f == folder_path {
+            bookmarks.push((title.clone(), url.clone()));
+        } else if !prefix.is_empty() && f.starts_with(&prefix) {
+            let rem = &f[prefix.len()..];
+            let next_seg = rem.split('/').next().unwrap_or(rem).trim();
+            if !next_seg.is_empty() && !subfolders.iter().any(|s| s.eq_ignore_ascii_case(next_seg)) {
+                subfolders.push(next_seg.to_string());
+            }
+        }
+    }
+
+    let dpi = state.snap.dpi;
+    let s = |v: i32| scale(v, dpi);
+    let count = subfolders.len() + bookmarks.len();
+    let visible = count.min(16).max(1) as i32;
+    let scroll_bar = if count > 16 { 22 } else { 0 };
+    let footer = if count > 0 { 38 } else { 0 };
+    let sub_w = s(310);
+    let sub_h = s(visible * 31 + scroll_bar + footer + 12);
+
+    let mut pt_r = POINT { x: row_rect.right, y: row_rect.top };
+    let mut pt_l = POINT { x: row_rect.left, y: row_rect.top };
+    let _ = ClientToScreen(state.hwnd, &mut pt_r);
+    let _ = ClientToScreen(state.hwnd, &mut pt_l);
+
+    let mut x = pt_r.x - s(2);
+    let mut y = pt_r.y - s(6);
+    let mon = MonitorFromPoint(pt_l, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+        if x + sub_w > mi.rcWork.right - 6 {
+            x = pt_l.x - sub_w + s(2);
+        }
+        x = x.clamp(mi.rcWork.left + 6, (mi.rcWork.right - sub_w - 6).max(mi.rcWork.left + 6));
+        y = y.clamp(mi.rcWork.top + 6, (mi.rcWork.bottom - sub_h - 6).max(mi.rcWork.top + 6));
+    }
+
+    let Ok(hinst) = GetModuleHandleW(None) else { return };
+    let Ok(sub_hwnd) = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        POPUP_CLASS,
+        w!(""),
+        WS_POPUP | WS_CLIPSIBLINGS,
+        x,
+        y,
+        sub_w,
+        sub_h,
+        Some(state.owner),
+        None,
+        Some(hinst.into()),
+        None,
+    ) else {
+        return;
+    };
+
+    let corner = DWMWCP_ROUND;
+    let _ = DwmSetWindowAttribute(
+        sub_hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner as *const _ as *const _,
+        mem::size_of_val(&corner) as u32,
+    );
+
+    let snap = PopupSnapshot {
+        kind: PopupKind::BookmarkFolder {
+            folder_path: folder_path.to_string(),
+            subfolders,
+            bookmarks,
+            all_bookmarks: Vec::new(),
+        },
+        dpi,
+        theme: state.snap.theme,
+        lang: state.snap.lang,
+        config: state.snap.config.clone(),
+        extensions: Vec::new(),
+        zoom_pct: state.snap.zoom_pct,
+        ram_mb: state.snap.ram_mb,
+        limit_mb: state.snap.limit_mb,
+    };
+    let sub_state = Box::new(PopupState {
+        owner: state.owner,
+        hwnd: sub_hwnd,
+        snap,
+        assets: GfxAssets::new(dpi),
+        ext_icons: HashMap::new(),
+        profile_avatar: None,
+        width: sub_w,
+        height: sub_h,
+        hits: Vec::new(),
+        hover_idx: None,
+        scroll_idx: 0,
+        tracking: false,
+        child_sub: None,
+        child_sub_key: None,
+        parent_popup: Some(state.hwnd),
+        is_submenu: true,
+        all_bookmarks: state.all_bookmarks.clone(),
+        result_slot: Rc::clone(&state.result_slot),
+    });
+    SetWindowLongPtrW(sub_hwnd, GWLP_USERDATA, Box::into_raw(sub_state) as isize);
+    let _ = ShowWindow(sub_hwnd, SW_SHOWNOACTIVATE);
+    state.child_sub = Some(sub_hwnd);
+    state.child_sub_key = Some(folder_path.to_string());
 }
 
 unsafe fn open_tab_group_submenu(state: &mut PopupState, row_rect: RECT, tab_index: usize) {
@@ -1241,10 +1581,13 @@ unsafe fn open_tab_group_submenu(state: &mut PopupState, row_rect: RECT, tab_ind
         height: sub_h,
         hits: Vec::new(),
         hover_idx: None,
+        scroll_idx: 0,
         tracking: false,
         child_sub: None,
+        child_sub_key: None,
         parent_popup: Some(state.hwnd),
         is_submenu: true,
+        all_bookmarks: Vec::new(),
         result_slot: Rc::clone(&state.result_slot),
     });
     SetWindowLongPtrW(sub_hwnd, GWLP_USERDATA, Box::into_raw(sub_state) as isize);
@@ -1329,15 +1672,42 @@ unsafe fn open_toolbar_submenu(state: &mut PopupState, row_rect: RECT) {
         height: sub_h,
         hits: Vec::new(),
         hover_idx: None,
+        scroll_idx: 0,
         tracking: false,
         child_sub: None,
+        child_sub_key: None,
         parent_popup: Some(state.hwnd),
         is_submenu: true,
+        all_bookmarks: Vec::new(),
         result_slot: Rc::clone(&state.result_slot),
     });
     SetWindowLongPtrW(sub_hwnd, GWLP_USERDATA, Box::into_raw(sub_state) as isize);
     let _ = ShowWindow(sub_hwnd, SW_SHOWNOACTIVATE);
     state.child_sub = Some(sub_hwnd);
+}
+
+fn popup_max_scroll(kind: &PopupKind) -> usize {
+    match kind {
+        PopupKind::BookmarkFolder { subfolders, bookmarks, .. } => {
+            (subfolders.len() + bookmarks.len()).saturating_sub(16)
+        }
+        PopupKind::BookmarkOverflow { entries, .. } => entries.len().saturating_sub(16),
+        _ => 0,
+    }
+}
+
+unsafe fn scroll_popup(hwnd: HWND, state: &mut PopupState, delta: i32) {
+    let max_s = popup_max_scroll(&state.snap.kind);
+    if max_s == 0 {
+        return;
+    }
+    let next = (state.scroll_idx as i32 + delta).clamp(0, max_s as i32) as usize;
+    if next != state.scroll_idx {
+        close_child_submenu(state);
+        state.scroll_idx = next;
+        state.hover_idx = None;
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 unsafe fn handle_popup_keydown(hwnd: HWND, state: &mut PopupState, vk: u16) -> bool {
@@ -1387,6 +1757,10 @@ unsafe fn handle_popup_keydown(hwnd: HWND, state: &mut PopupState, vk: u16) -> b
                 return false;
             };
             let (rc, act) = (hit.rect, hit.action.clone());
+            if let PopupAction::OpenBookmarkSubfolder(ref fp) = act {
+                open_bookmark_folder_submenu(state, rc, fp);
+                return true;
+            }
             if let PopupAction::TabOpenGroupSub(ti) = act {
                 open_tab_group_submenu(state, rc, ti);
                 return true;
@@ -1395,21 +1769,28 @@ unsafe fn handle_popup_keydown(hwnd: HWND, state: &mut PopupState, vk: u16) -> b
                 open_toolbar_submenu(state, rc);
                 return true;
             }
+            if let PopupAction::PopupScroll(delta) = act {
+                scroll_popup(hwnd, state, delta);
+                return true;
+            }
             if act == PopupAction::BmNoop {
+                return true;
+            }
+            if matches!(act, PopupAction::ZoomOut | PopupAction::ZoomReset | PopupAction::ZoomIn) {
+                state.snap.zoom_pct = match act {
+                    PopupAction::ZoomOut => crate::tab::step_zoom_pct(state.snap.zoom_pct, false),
+                    PopupAction::ZoomReset => 100,
+                    PopupAction::ZoomIn => crate::tab::step_zoom_pct(state.snap.zoom_pct, true),
+                    _ => state.snap.zoom_pct,
+                };
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                *state.result_slot.borrow_mut() = Some(act);
+                let _ = PostMessageW(Some(state.owner), WM_APP_POPUP_ACTION, WPARAM(0), LPARAM(0));
                 return true;
             }
             *state.result_slot.borrow_mut() = Some(act);
             let _ = PostMessageW(Some(state.owner), WM_APP_POPUP_ACTION, WPARAM(0), LPARAM(0));
-            if let Some(parent) = state.parent_popup {
-                if IsWindow(Some(parent)).as_bool() {
-                    let _ = DestroyWindow(parent);
-                } else {
-                    let _ = DestroyWindow(hwnd);
-                }
-            } else {
-                close_child_submenu(state);
-                let _ = DestroyWindow(hwnd);
-            }
+            destroy_popup_root(hwnd, state);
             true
         }
         _ => false,
@@ -1428,6 +1809,11 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             return windows::Win32::Foundation::LRESULT(MA_NOACTIVATE as isize);
         }
         WM_ERASEBKGND => return windows::Win32::Foundation::LRESULT(1),
+        WM_APP_POPUP_UPDATE_ZOOM => {
+            state.snap.zoom_pct = (wparam.0 as u32).clamp(25, 500);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return windows::Win32::Foundation::LRESULT(0);
+        }
         WM_PAINT => {
             paint_popup(state);
             return windows::Win32::Foundation::LRESULT(0);
@@ -1444,23 +1830,19 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             if idx != state.hover_idx {
                 state.hover_idx = idx;
                 let _ = InvalidateRect(Some(hwnd), None, false);
-                if !state.is_submenu {
-                    let sub_rc = idx.and_then(|i| {
-                        state.hits.get(i).and_then(|h| match h.action {
-                            PopupAction::BmOpenToolbarSub => Some((h.rect, None)),
-                            PopupAction::TabOpenGroupSub(ti) => Some((h.rect, Some(ti))),
-                            _ => None,
-                        })
-                    });
-                    if let Some((r, tab_grp_idx)) = sub_rc {
-                        if let Some(ti) = tab_grp_idx {
-                            open_tab_group_submenu(state, r, ti);
-                        } else {
-                            open_toolbar_submenu(state, r);
-                        }
-                    } else {
-                        close_child_submenu(state);
-                    }
+                let sub_action = idx.and_then(|i| {
+                    state.hits.get(i).and_then(|h| match &h.action {
+                        PopupAction::OpenBookmarkSubfolder(fp) => Some((h.rect, 1u8, Some(fp.clone()), 0usize)),
+                        PopupAction::BmOpenToolbarSub if !state.is_submenu => Some((h.rect, 2u8, None, 0usize)),
+                        PopupAction::TabOpenGroupSub(ti) if !state.is_submenu => Some((h.rect, 3u8, None, *ti)),
+                        _ => None,
+                    })
+                });
+                match sub_action {
+                    Some((r, 1, Some(fp), _)) => open_bookmark_folder_submenu(state, r, &fp),
+                    Some((r, 2, _, _)) => open_toolbar_submenu(state, r),
+                    Some((r, 3, _, ti)) => open_tab_group_submenu(state, r, ti),
+                    _ => close_child_submenu(state),
                 }
             }
             return windows::Win32::Foundation::LRESULT(0);
@@ -1482,6 +1864,12 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             }
             return windows::Win32::Foundation::LRESULT(0);
         }
+        WM_MOUSEWHEEL => {
+            let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let step = if wheel_delta < 0 { 2 } else { -2 };
+            scroll_popup(hwnd, state, step);
+            return windows::Win32::Foundation::LRESULT(0);
+        }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1491,6 +1879,10 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 .find(|h| x >= h.rect.left && x < h.rect.right && y >= h.rect.top && y < h.rect.bottom)
                 .map(|h| (h.rect, h.action.clone()));
             if let Some((rc, ref act)) = chosen {
+                if let PopupAction::OpenBookmarkSubfolder(ref fp) = *act {
+                    open_bookmark_folder_submenu(state, rc, fp);
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
                 if let PopupAction::TabOpenGroupSub(ti) = *act {
                     open_tab_group_submenu(state, rc, ti);
                     return windows::Win32::Foundation::LRESULT(0);
@@ -1499,7 +1891,23 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                     open_toolbar_submenu(state, rc);
                     return windows::Win32::Foundation::LRESULT(0);
                 }
+                if let PopupAction::PopupScroll(delta) = *act {
+                    scroll_popup(hwnd, state, delta);
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
                 if *act == PopupAction::BmNoop {
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+                if matches!(*act, PopupAction::ZoomOut | PopupAction::ZoomReset | PopupAction::ZoomIn) {
+                    state.snap.zoom_pct = match *act {
+                        PopupAction::ZoomOut => crate::tab::step_zoom_pct(state.snap.zoom_pct, false),
+                        PopupAction::ZoomReset => 100,
+                        PopupAction::ZoomIn => crate::tab::step_zoom_pct(state.snap.zoom_pct, true),
+                        _ => state.snap.zoom_pct,
+                    };
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    *state.result_slot.borrow_mut() = Some(act.clone());
+                    let _ = PostMessageW(Some(state.owner), WM_APP_POPUP_ACTION, WPARAM(0), LPARAM(0));
                     return windows::Win32::Foundation::LRESULT(0);
                 }
             }
@@ -1507,16 +1915,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 *state.result_slot.borrow_mut() = Some(act);
                 let _ = PostMessageW(Some(state.owner), WM_APP_POPUP_ACTION, WPARAM(0), LPARAM(0));
             }
-            if let Some(parent) = state.parent_popup {
-                if IsWindow(Some(parent)).as_bool() {
-                    let _ = DestroyWindow(parent);
-                } else {
-                    let _ = DestroyWindow(hwnd);
-                }
-            } else {
-                close_child_submenu(state);
-                let _ = DestroyWindow(hwnd);
-            }
+            destroy_popup_root(hwnd, state);
             return windows::Win32::Foundation::LRESULT(0);
         }
         WM_KEYDOWN => {
@@ -1524,23 +1923,14 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 return windows::Win32::Foundation::LRESULT(0);
             }
             if wparam.0 as u16 == VK_ESCAPE.0 {
-                if let Some(parent) = state.parent_popup {
-                    if IsWindow(Some(parent)).as_bool() {
-                        let _ = DestroyWindow(parent);
-                    } else {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                } else {
-                    close_child_submenu(state);
-                    let _ = DestroyWindow(hwnd);
-                }
+                destroy_popup_root(hwnd, state);
                 return windows::Win32::Foundation::LRESULT(0);
             }
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && !state.is_submenu {
                 let other = HWND(lparam.0 as *mut _);
-                if state.child_sub != Some(other) {
+                if !is_descendant_popup(state, other) {
                     close_child_submenu(state);
                     let _ = DestroyWindow(hwnd);
                     return windows::Win32::Foundation::LRESULT(0);
@@ -1905,6 +2295,199 @@ unsafe extern "system" fn tooltip_wnd_proc(
 }
 
 // =========================================================================
+// Floating non-activating Toast Window (renders above WebView2 child HWND!)
+// =========================================================================
+
+const TOAST_CLASS: PCWSTR = w!("KryonWebToastWnd");
+
+struct ToastPaintState {
+    message: String,
+    kind: ToastKind,
+    dpi: u32,
+    theme: Theme,
+    assets: GfxAssets,
+}
+
+pub struct ToastWindow {
+    hwnd: HWND,
+    visible: bool,
+}
+
+impl ToastWindow {
+    pub fn new(owner: HWND) -> Option<Self> {
+        unsafe {
+            let Ok(hinst) = GetModuleHandleW(None) else { return None };
+            let wc = WNDCLASSEXW {
+                cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(toast_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: TOAST_CLASS,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                TOAST_CLASS,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                Some(owner),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .ok()?;
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                mem::size_of_val(&corner) as u32,
+            );
+            let state = Box::new(ToastPaintState {
+                message: String::new(),
+                kind: ToastKind::Info,
+                dpi: 96,
+                theme: crate::theme::THEMES[0],
+                assets: GfxAssets::new(96),
+            });
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            Some(Self { hwnd, visible: false })
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        owner: HWND,
+        win_w: i32,
+        win_h: i32,
+        message: &str,
+        kind: ToastKind,
+        dpi: u32,
+        theme: Theme,
+    ) {
+        if message.is_empty() || win_w <= 0 || win_h <= 0 {
+            self.hide();
+            return;
+        }
+        let s = |v: i32| scale(v, dpi);
+        let char_count = message.chars().count().min(180) as i32;
+        let max_w = (win_w - s(48)).clamp(s(220), s(720));
+        let tw = (char_count * s(7) + s(48)).clamp(s(220), max_w);
+        let th = s(38);
+        let local_x = (win_w - tw) / 2;
+        let local_y = (win_h - th - s(24)).max(s(64));
+        let mut pt = POINT { x: local_x, y: local_y };
+        unsafe {
+            let _ = ClientToScreen(owner, &mut pt);
+            let mut x = pt.x;
+            let mut y = pt.y;
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                x = x.clamp(mi.rcWork.left + 8, (mi.rcWork.right - tw - 8).max(mi.rcWork.left + 8));
+                y = y.clamp(mi.rcWork.top + 8, (mi.rcWork.bottom - th - 8).max(mi.rcWork.top + 8));
+            }
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut ToastPaintState;
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if st.dpi != dpi {
+                    st.dpi = dpi;
+                    st.assets.rebuild_fonts(dpi);
+                }
+                st.message = message.to_string();
+                st.kind = kind;
+                st.theme = theme;
+            }
+            let _ = SetWindowPos(self.hwnd, None, x, y, tw, th, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            if !self.visible {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.visible = true;
+            }
+        }
+    }
+
+    pub fn hide(&mut self) {
+        if self.visible {
+            self.visible = false;
+            unsafe { let _ = ShowWindow(self.hwnd, SW_HIDE); }
+        }
+    }
+}
+
+impl Drop for ToastWindow {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.is_invalid() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn toast_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ToastPaintState;
+    match msg {
+        WM_NCHITTEST => return windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => return windows::Win32::Foundation::LRESULT(1),
+        WM_PAINT if !ptr.is_null() => {
+            let st = &mut *ptr;
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_invalid() {
+                let mut rc = RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+                let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+                if w > 0 && h > 0 {
+                    if let Some(buf) = DoubleBuffer::new(hdc, w, h) {
+                        if let Some(canvas) = Canvas::from_hdc(buf.hdc()) {
+                            let s = |v: i32| scale(v, st.dpi);
+                            let r = s(10) as f32;
+                            let accent = match st.kind {
+                                ToastKind::Success => Rgb::new(0x3F, 0xB9, 0x50),
+                                ToastKind::Info => Rgb::new(0x58, 0xA6, 0xFF),
+                                ToastKind::Warning => Rgb::new(0xE3, 0xB3, 0x41),
+                                ToastKind::Error => Rgb::new(0xF8, 0x51, 0x49),
+                            };
+                            canvas.fill_round_rect(0.0, 0.0, w as f32, h as f32, r, Rgb::new(0x16, 0x1B, 0x22), 252);
+                            canvas.stroke_round_rect(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0, r, 1.2, accent, 235);
+                            canvas.fill_round_rect(s(12) as f32, s(11) as f32, s(4) as f32, (h - s(22)).max(4) as f32, 2.0, accent, 255);
+                            draw_text_ellipsis(
+                                buf.hdc(),
+                                st.assets.font_ui_sm,
+                                &st.message,
+                                RECT { left: s(24), top: 0, right: w - s(14), bottom: h },
+                                Rgb::new(0xE6, 0xED, 0xF3),
+                            );
+                        }
+                    }
+                }
+            }
+            let _ = EndPaint(hwnd, &ps);
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        WM_DESTROY if !ptr.is_null() => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+// =========================================================================
 // Firefox-style Omnibox History / Bookmarks / Switch-to-Tab Dropdown
 // =========================================================================
 
@@ -1995,7 +2578,15 @@ impl OmniDropdownWindow {
         }
     }
 
-    pub fn update(&mut self, anchor_screen_rc: RECT, items: Vec<OmniSuggestion>, dpi: u32, theme: Theme, lang: Lang) {
+    pub fn update(
+        &mut self,
+        anchor_screen_rc: RECT,
+        items: Vec<OmniSuggestion>,
+        initial_selected: Option<usize>,
+        dpi: u32,
+        theme: Theme,
+        lang: Lang,
+    ) {
         if items.is_empty() {
             self.hide();
             return;
@@ -2014,8 +2605,9 @@ impl OmniDropdownWindow {
                     st.dpi = dpi;
                     st.assets.rebuild_fonts(dpi);
                 }
+                let clamped_sel = initial_selected.filter(|&i| i < items.len().min(9));
                 st.items = items;
-                st.selected = None;
+                st.selected = clamped_sel;
                 st.theme = theme;
                 st.lang = lang;
             }

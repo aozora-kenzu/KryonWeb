@@ -67,10 +67,14 @@ fn main() {
         return;
     }
 
-    let initial_url = std::env::args().nth(1).and_then(|arg| {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let force_new_window = args.iter().any(|a| a.eq_ignore_ascii_case("--new-window"));
+    let initial_url = args.iter().find_map(|arg| {
         let trimmed = arg.trim();
         if trimmed.is_empty() || trimmed.starts_with("--") {
             None
+        } else if let Some(file_url) = default_browser::local_path_to_file_url(trimmed) {
+            Some(file_url)
         } else {
             Some(config::resolve_address_input(
                 trimmed,
@@ -80,6 +84,14 @@ fn main() {
     });
 
     let storage = config::Storage::detect();
+    if !force_new_window {
+        if let Some(ref url) = initial_url {
+            if instance::try_forward_url_to_existing(&storage.root, url) {
+                unsafe { CoUninitialize(); }
+                return;
+            }
+        }
+    }
     let browser_app_id = webapp::browser_app_id_for(&storage.root);
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(&browser_app_id));
