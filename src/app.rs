@@ -115,6 +115,7 @@ const TIMER_CAPTURE_PREVIEW: usize = 5;
 const TIMER_TOUR_ANIM: usize = 6;
 const TIMER_CLIPBOARD_CLEAR: usize = 7;
 const TIMER_OMNI_SUGGEST: usize = 8;
+const TIMER_POST_LOAD_TIDY: usize = 9;
 
 #[derive(Clone)]
 enum BookmarkClipboard {
@@ -278,6 +279,7 @@ pub struct App {
     welcome_tour: Option<WelcomeTour>,
     tour_timer_active: bool,
     last_copied_password: Option<String>,
+    tidy_tab_id: Option<u64>,
     layout: LayoutRects,
 }
 
@@ -490,6 +492,7 @@ impl App {
         engine.set_shortcuts(shortcuts.clone());
         let cached_favicons = crate::favicon::load_cached_favicons(&storage.favicons_dir());
         engine.set_bg_color(theme.window_bg.0, theme.window_bg.1, theme.window_bg.2);
+        engine.set_preferred_dark(theme.is_dark);
         if let Some(ref wa) = webapp {
             engine.set_webapp_scope_url(Some(wa.url.clone()));
         }
@@ -669,6 +672,7 @@ impl App {
             welcome_tour: None,
             tour_timer_active: false,
             last_copied_password: None,
+            tidy_tab_id: None,
             layout,
         });
         let pick_slot_clone = Rc::clone(&app.omni_pick_slot);
@@ -758,6 +762,7 @@ impl App {
             let _ = KillTimer(Some(hwnd), TIMER_LOAD_ANIM);
             let _ = KillTimer(Some(hwnd), TIMER_TOUR_ANIM);
             let _ = KillTimer(Some(hwnd), TIMER_CLIPBOARD_CLEAR);
+            let _ = KillTimer(Some(hwnd), TIMER_POST_LOAD_TIDY);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
 
@@ -1214,6 +1219,7 @@ impl App {
         self.omnibox_brush = unsafe { CreateSolidBrush(COLORREF(self.theme.omnibox_bg.colorref())) };
         self.sync_start_edit_brush();
         self.engine.set_bg_color(self.theme.window_bg.0, self.theme.window_bg.1, self.theme.window_bg.2);
+        self.engine.set_preferred_dark(self.theme.is_dark);
         self.apply_dwm_chrome();
         crate::devtools::apply_devtools_window_theme(self.theme.is_dark);
         unsafe {
@@ -1455,13 +1461,18 @@ impl App {
     }
 
     fn sync_active_webview_visibility(&mut self) {
-        let active = self.tabs.active();
-        if self.welcome_tour.is_some() || is_internal_url(&active.url) {
+        let active_url = self.tabs.active().url.clone();
+        let on_start = is_newtab_url(&active_url) || self.welcome_tour.is_some();
+        let on_appearance = (is_settings_url(&active_url) && self.settings_section == SettingsSection::Appearance)
+            || self.welcome_tour.is_some();
+        crate::wallpaper::trim_caches(on_start, on_appearance);
+        if self.welcome_tour.is_some() || is_internal_url(&active_url) {
             self.engine.hide_all();
-        } else if self.engine.has_controller(active.id) {
-            self.engine.show_only(active.id, self.layout.content);
+        } else if self.engine.has_controller(self.tabs.active().id) {
+            self.engine.show_only(self.tabs.active().id, self.layout.content);
             self.focus_active_webview_if_ready();
         } else {
+            let active = self.tabs.active();
             let (id, url, pm) = (active.id, active.url.clone(), active.is_private);
             self.engine.open_url(id, &url, pm, self.layout.content, true);
         }
@@ -2493,6 +2504,9 @@ impl App {
                     self.refresh_default_browser_status();
                 } else if sec == SettingsSection::AccountData {
                     self.profiles = crate::profiles::ProfileStore::load(&self.storage.base_root);
+                }
+                if sec != SettingsSection::Appearance {
+                    crate::wallpaper::trim_caches(false, false);
                 }
                 self.page_scroll = 0;
                 self.page_hover_idx = None;
@@ -3604,7 +3618,11 @@ impl App {
                         self.load_progress = 1.0;
                         if is_web {
                             self.preview_capture_tab_id = Some(tab_id);
-                            unsafe { let _ = SetTimer(Some(self.hwnd), TIMER_CAPTURE_PREVIEW, 550, None); }
+                            self.tidy_tab_id = Some(tab_id);
+                            unsafe {
+                                let _ = SetTimer(Some(self.hwnd), TIMER_CAPTURE_PREVIEW, 550, None);
+                                let _ = SetTimer(Some(self.hwnd), TIMER_POST_LOAD_TIDY, 3_500, None);
+                            }
                         }
                     }
                     if let Some((tt, uu)) = rec { self.history.record(&tt, &uu); let _ = self.history.save(&self.storage.history_path()); }
@@ -3719,7 +3737,16 @@ impl App {
                     }
                 }
                 WebViewEvent::NewTabRequested { url, is_private } => self.open_new_tab(&url, is_private),
-                WebViewEvent::AdBlocked { tab_id } => { self.total_blocked_session += 1; self.carbon.record_blocked_request(); if let Some(t) = self.tabs.by_id_mut(tab_id) { t.blocked_count = t.blocked_count.saturating_add(1); } need_paint = true; }
+                WebViewEvent::AdBlocked { tab_id, count } => {
+                    self.total_blocked_session = self.total_blocked_session.saturating_add(count as u64);
+                    for _ in 0..count {
+                        self.carbon.record_blocked_request();
+                    }
+                    if let Some(t) = self.tabs.by_id_mut(tab_id) {
+                        t.blocked_count = t.blocked_count.saturating_add(count);
+                    }
+                    need_paint = true;
+                }
                 WebViewEvent::MediaDetected { tab_id, item } => {
                     self.record_tab_media(tab_id, item);
                     if self.panel_open && self.panel_tab == PanelTab::Media && tab_id == self.tabs.active().id {
@@ -5437,6 +5464,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let _ = KillTimer(Some(hwnd), TIMER_CLIPBOARD_CLEAR);
                 if let Some(pw) = app.last_copied_password.take() {
                     clear_clipboard_if_matches(hwnd, &pw);
+                }
+                return LRESULT(0);
+            }
+            if wparam.0 == TIMER_POST_LOAD_TIDY {
+                let _ = KillTimer(Some(hwnd), TIMER_POST_LOAD_TIDY);
+                if let Some(tid) = app.tidy_tab_id.take() {
+                    app.engine.post_load_tidy(tid);
                 }
                 return LRESULT(0);
             }

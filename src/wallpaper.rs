@@ -40,12 +40,21 @@ thread_local! {
 
 /// Releases cached GDI+ wallpaper images before `GdiplusShutdown`.
 pub fn clear_caches() {
-    ACTIVE_WP_CACHE.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
-    THUMB_WP_CACHE.with(|cell| {
-        cell.borrow_mut().clear();
-    });
+    trim_caches(false, false);
+}
+
+/// Drops wallpaper caches that are not currently visible to keep host RAM low.
+pub fn trim_caches(keep_active_wp: bool, keep_thumbs: bool) {
+    if !keep_active_wp {
+        ACTIVE_WP_CACHE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+    if !keep_thumbs {
+        THUMB_WP_CACHE.with(|cell| {
+            cell.borrow_mut().clear();
+        });
+    }
 }
 
 pub fn resolve_wallpaper_id(id: &str) -> &'static str {
@@ -166,7 +175,7 @@ pub fn paint_wallpaper(
             };
             if needs_load {
                 if let Some(bytes) = embedded_webp_bytes(resolved) {
-                    if let Some(img) = GdiImage::from_webp_bytes(bytes) {
+                    if let Some(img) = GdiImage::from_webp_bytes_thumb(bytes, 1920, 1080) {
                         *slot = Some((resolved, img));
                     }
                 }

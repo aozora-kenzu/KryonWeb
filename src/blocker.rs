@@ -400,6 +400,24 @@ impl Blocker {
             .any(|pat| url_lower.contains(pat.as_str()))
     }
 
+    pub fn count_blocked_urls(&self, urls: &[&str], page_url: &str) -> u32 {
+        if !self.enabled {
+            return 0;
+        }
+        let page_base = page_url.split('#').next().unwrap_or(page_url);
+        let mut count = 0u32;
+        for &u in urls {
+            let base = u.split('#').next().unwrap_or(u);
+            if base == page_base {
+                continue;
+            }
+            if self.should_block(u) {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
     pub fn rule_count(&self) -> usize {
         if self.dnr_rule_count > 0 {
             self.dnr_rule_count + self.cosmetic_count
@@ -548,5 +566,26 @@ mod tests {
         assert!(!css.contains(".keep-me"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn counts_blocked_urls_ignoring_page_and_normal_assets() {
+        let blocker = Blocker::new(true);
+        let urls = [
+            "https://www.youtube.com/watch?v=abc",
+            "https://www.youtube.com/s/desktop/app.js",
+            "https://googleads.g.doubleclick.net/pagead/id",
+            "https://www.youtube.com/pagead/adview?ai=1",
+            "https://www.google-analytics.com/g/collect",
+            "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+        ];
+        let count = blocker.count_blocked_urls(&urls, "https://www.youtube.com/watch?v=abc#top");
+        assert_eq!(count, 3);
+
+        let disabled = Blocker::new(false);
+        assert_eq!(
+            disabled.count_blocked_urls(&urls, "https://www.youtube.com/watch?v=abc"),
+            0
+        );
     }
 }

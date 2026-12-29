@@ -14,16 +14,18 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
     ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2Profile7,
     ICoreWebView2WebResourceRequestedEventHandler, ICoreWebView2_11, ICoreWebView2_13,
-    ICoreWebView2_15, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
+    ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
     COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
     COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
-    COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
     COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -112,6 +114,7 @@ pub enum WebViewEvent {
     },
     AdBlocked {
         tab_id: u64,
+        count: u32,
     },
     MediaDetected {
         tab_id: u64,
@@ -290,29 +293,216 @@ fn apply_motion_cdp(webview: &ICoreWebView2, force_smooth: bool, reduced_motion:
     }
 }
 
-pub fn current_app_memory_mb() -> f64 {
-    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::GetCurrentProcess;
+/// Reads a process's Private Working Set (matching Windows Task Manager's Memory column),
+/// falling back to PrivateUsage and then WorkingSetSize if unavailable.
+fn process_private_working_set_bytes(hproc: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        PROCESS_MEMORY_COUNTERS_EX2,
+    };
     unsafe {
+        let mut pmc2 = PROCESS_MEMORY_COUNTERS_EX2 {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+            ..Default::default()
+        };
+        if K32GetProcessMemoryInfo(
+            hproc,
+            &mut pmc2 as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+            pmc2.cb,
+        )
+        .as_bool()
+            && pmc2.PrivateWorkingSetSize > 0
+        {
+            return Some(pmc2.PrivateWorkingSetSize as u64);
+        }
+        let mut pmc_ex = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        if K32GetProcessMemoryInfo(
+            hproc,
+            &mut pmc_ex as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+            pmc_ex.cb,
+        )
+        .as_bool()
+            && pmc_ex.PrivateUsage > 0
+        {
+            return Some(pmc_ex.PrivateUsage as u64);
+        }
         let mut pmc = PROCESS_MEMORY_COUNTERS {
             cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
             ..Default::default()
         };
-        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).as_bool() {
-            pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)
-        } else {
-            6.5
+        if K32GetProcessMemoryInfo(hproc, &mut pmc, pmc.cb).as_bool() {
+            return Some(pmc.WorkingSetSize as u64);
+        }
+        None
+    }
+}
+
+pub fn current_app_memory_mb() -> f64 {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let bytes = unsafe { process_private_working_set_bytes(GetCurrentProcess()) };
+    bytes
+        .map(|b| b as f64 / (1024.0 * 1024.0))
+        .unwrap_or(6.5)
+}
+
+// Samples visible background luminance on a 6x5 viewport grid so already-dark sites
+// (e.g. GitHub Dark, YouTube Dark) are left untouched instead of getting inverted.
+const DETECT_DARK_PAGE_JS: &str = r#"(() => {
+  const d = document, E = d.documentElement, C = e => getComputedStyle(e), W = innerWidth, H = innerHeight;
+  if (!d.body || W < 40 || H < 40) return 'unknown';
+  const baseDark = C(E).colorScheme.includes('dark') && matchMedia('(prefers-color-scheme: dark)').matches;
+  let total = 0, dark = 0;
+  for (let i = 1; i < 7; i++) {
+    for (let j = 1; j < 6; j++) {
+      let e = d.elementFromPoint(W * i / 7, H * j / 6), v = baseDark;
+      if (e && /^(IMG|VIDEO|CANVAS|IFRAME|SVG|svg)$/.test(e.tagName)) continue;
+      for (; e; e = e.parentElement) {
+        const s = C(e);
+        const m = s.backgroundColor.match(/^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?/);
+        if (m && (m[4] === undefined || +m[4] > 0.5)) {
+          v = (0.2126 * +m[1] + 0.7152 * +m[2] + 0.0722 * +m[3]) < 85;
+          break;
+        }
+        if (s.backgroundImage && s.backgroundImage !== 'none') {
+          v = null;
+          break;
+        }
+      }
+      if (v !== null) {
+        total++;
+        if (v) dark++;
+      }
+    }
+  }
+  if (total < 4) return 'unknown';
+  return (dark / total >= 0.75) ? 'dark' : 'light';
+})()"#;
+
+const RESOURCE_URLS_JS: &str =
+    "JSON.stringify(performance.getEntriesByType('resource').slice(-250).map(e => e.name))";
+
+fn apply_auto_dark_cdp(webview: &ICoreWebView2, enabled: bool) {
+    let params = HSTRING::from(if enabled {
+        r#"{"enabled":true}"#
+    } else {
+        "{}"
+    });
+    let cb = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_hr, _res| Ok(())));
+    unsafe {
+        let _ = webview.CallDevToolsProtocolMethod(
+            w!("Emulation.setAutoDarkModeOverride"),
+            &params,
+            &cb,
+        );
+    }
+}
+
+fn apply_smart_darken(webview: &ICoreWebView2, darken_enabled: bool) {
+    let clear_legacy =
+        HSTRING::from("document.getElementById('kryon-darken-style')?.remove();");
+    let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+    unsafe {
+        let _ = webview.ExecuteScript(&clear_legacy, &noop);
+    }
+    if !darken_enabled {
+        apply_auto_dark_cdp(webview, false);
+        return;
+    }
+    let wv_cb = webview.clone();
+    let js_w = HSTRING::from(DETECT_DARK_PAGE_JS);
+    let cb = ExecuteScriptCompletedHandler::create(Box::new(move |hr, result| {
+        if hr.is_ok() {
+            let verdict: String = serde_json::from_str(&result).unwrap_or_default();
+            apply_auto_dark_cdp(&wv_cb, verdict == "light");
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = webview.ExecuteScript(&js_w, &cb);
+    }
+}
+
+fn apply_preferred_color_scheme(webview: &ICoreWebView2, is_dark: bool) {
+    if let Ok(wv13) = webview.cast::<ICoreWebView2_13>() {
+        unsafe {
+            if let Ok(profile) = wv13.Profile() {
+                let scheme = if is_dark {
+                    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+                } else {
+                    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
+                };
+                let _ = profile.SetPreferredColorScheme(scheme);
+            }
         }
     }
 }
 
-const DARKEN_CSS_JS: &str = r#"(() => {
-  if (document.getElementById('kryon-darken-style')) return;
-  const s = document.createElement('style');
-  s.id = 'kryon-darken-style';
-  s.textContent = 'html { filter: invert(0.92) hue-rotate(180deg) !important; background: #111 !important; } img, video, picture, canvas, svg { filter: invert(1) hue-rotate(180deg) !important; }';
-  (document.head || document.documentElement).appendChild(s);
-})();"#;
+fn tally_shield_blocked(
+    webview: &ICoreWebView2,
+    tab_id: u64,
+    is_private: bool,
+    hwnd: HWND,
+    blocker: &Rc<RefCell<Blocker>>,
+    counted_ad_urls: &Rc<RefCell<HashMap<u64, HashSet<String>>>>,
+    events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
+) {
+    if is_private || !blocker.borrow().enabled {
+        return;
+    }
+    let page_url = unsafe {
+        let mut uri = PWSTR::null();
+        if webview.Source(&mut uri).is_ok() {
+            pwstr_to_string(uri)
+        } else {
+            String::new()
+        }
+    };
+    if page_url.is_empty() || crate::config::is_internal_url(&page_url) {
+        return;
+    }
+    let blocker_cb = Rc::clone(blocker);
+    let counted_cb = Rc::clone(counted_ad_urls);
+    let events_cb = Rc::clone(events);
+    let js_w = HSTRING::from(RESOURCE_URLS_JS);
+    let cb = ExecuteScriptCompletedHandler::create(Box::new(move |hr, json_result| {
+        if hr.is_err() || !blocker_cb.borrow().enabled {
+            return Ok(());
+        }
+        let inner: String = serde_json::from_str(&json_result).unwrap_or_default();
+        let urls: Vec<String> = serde_json::from_str(&inner).unwrap_or_default();
+        if urls.is_empty() {
+            return Ok(());
+        }
+        let mut new_urls: Vec<String> = Vec::new();
+        {
+            let mut map = counted_cb.borrow_mut();
+            let set = map.entry(tab_id).or_default();
+            if set.len() > 512 {
+                set.clear();
+            }
+            for u in urls {
+                if set.insert(u.clone()) {
+                    new_urls.push(u);
+                }
+            }
+        }
+        if new_urls.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<&str> = new_urls.iter().map(|s| s.as_str()).collect();
+        let count = blocker_cb.borrow().count_blocked_urls(&refs, &page_url);
+        if count > 0 {
+            push_event(&events_cb, hwnd, WebViewEvent::AdBlocked { tab_id, count });
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = webview.ExecuteScript(&js_w, &cb);
+    }
+}
 
 pub struct WebViewManager {
     hwnd: HWND,
@@ -324,6 +514,8 @@ pub struct WebViewManager {
     https_bypass_hosts: Rc<RefCell<HashSet<String>>>,
     pending_https_upgrades: Rc<RefCell<HashMap<u64, (String, String)>>>,
     darken_websites: Rc<RefCell<bool>>,
+    preferred_dark: Rc<RefCell<bool>>,
+    counted_ad_urls: Rc<RefCell<HashMap<u64, HashSet<String>>>>,
     hardware_acceleration: bool,
     stop_autoplay: bool,
     reduce_ssd_writes: bool,
@@ -378,6 +570,8 @@ impl WebViewManager {
             https_bypass_hosts: Rc::new(RefCell::new(HashSet::new())),
             pending_https_upgrades: Rc::new(RefCell::new(HashMap::new())),
             darken_websites: Rc::new(RefCell::new(cfg.darken_websites)),
+            preferred_dark: Rc::new(RefCell::new(true)),
+            counted_ad_urls: Rc::new(RefCell::new(HashMap::new())),
             hardware_acceleration: cfg.hardware_acceleration,
             stop_autoplay: cfg.stop_autoplay,
             reduce_ssd_writes: cfg.reduce_ssd_writes,
@@ -480,18 +674,54 @@ impl WebViewManager {
         }
     }
 
+    pub fn set_preferred_dark(&self, is_dark: bool) {
+        *self.preferred_dark.borrow_mut() = is_dark;
+        let darken_on = *self.darken_websites.borrow();
+        for tc in self.controllers.borrow().values() {
+            apply_preferred_color_scheme(&tc.webview, is_dark);
+            if darken_on {
+                apply_smart_darken(&tc.webview, true);
+            }
+        }
+    }
+
     pub fn set_darken_websites(&self, enabled: bool) {
         *self.darken_websites.borrow_mut() = enabled;
-        let js = HSTRING::from(if enabled {
-            DARKEN_CSS_JS
-        } else {
-            "document.getElementById('kryon-darken-style')?.remove();"
-        });
         for tc in self.controllers.borrow().values() {
-            let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
-            unsafe {
-                let _ = tc.webview.ExecuteScript(&js, &noop);
-            }
+            apply_smart_darken(&tc.webview, enabled);
+        }
+    }
+
+    /// Runs post-load V8 GC, lazy-ad Shield tally, and SPA auto-dark re-check.
+    pub fn post_load_tidy(&self, tab_id: u64) {
+        let Some((webview, is_private)) = self
+            .controllers
+            .borrow()
+            .get(&tab_id)
+            .map(|tc| (tc.webview.clone(), tc.is_private))
+        else {
+            return;
+        };
+        let gc_cb = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_hr, _res| Ok(())));
+        unsafe {
+            let _ = webview.CallDevToolsProtocolMethod(
+                w!("HeapProfiler.collectGarbage"),
+                w!("{}"),
+                &gc_cb,
+            );
+        }
+        self.mem_cache.borrow_mut().0 = None;
+        tally_shield_blocked(
+            &webview,
+            tab_id,
+            is_private,
+            self.hwnd,
+            &self.blocker,
+            &self.counted_ad_urls,
+            &self.events,
+        );
+        if *self.darken_websites.borrow() {
+            apply_smart_darken(&webview, true);
         }
     }
 
@@ -605,7 +835,7 @@ impl WebViewManager {
         let engine_mb = if root_pids.is_empty() {
             0.0
         } else {
-            sum_process_tree_working_set_mb(&root_pids)
+            sum_process_tree_private_mb(&root_pids)
         };
         let total_mb = app_mb + engine_mb;
         *self.mem_cache.borrow_mut() = (Some(now), app_mb, total_mb);
@@ -661,6 +891,9 @@ impl WebViewManager {
         if let Some(tc) = self.controllers.borrow().get(&tab_id) {
             unsafe {
                 let _ = tc.controller.SetIsVisible(false);
+                if let Ok(wv19) = tc.webview.cast::<ICoreWebView2_19>() {
+                    let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                }
             }
             if let Ok(wv3) = tc.webview.cast::<ICoreWebView2_3>() {
                 let cb = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
@@ -668,6 +901,7 @@ impl WebViewManager {
                     let _ = wv3.TrySuspend(&cb);
                 }
             }
+            self.mem_cache.borrow_mut().0 = None;
         }
     }
 
@@ -798,6 +1032,9 @@ impl WebViewManager {
             let wide = HSTRING::from(url);
             unsafe {
                 if visible {
+                    if let Ok(wv19) = tc.webview.cast::<ICoreWebView2_19>() {
+                        let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+                    }
                     if let Ok(wv3) = tc.webview.cast::<ICoreWebView2_3>() {
                         let _ = wv3.Resume();
                     }
@@ -849,6 +1086,9 @@ impl WebViewManager {
         for (&id, tc) in map.iter() {
             unsafe {
                 if id == active_tab_id {
+                    if let Ok(wv19) = tc.webview.cast::<ICoreWebView2_19>() {
+                        let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+                    }
                     if let Ok(wv3) = tc.webview.cast::<ICoreWebView2_3>() {
                         let _ = wv3.Resume();
                     }
@@ -1204,6 +1444,7 @@ impl WebViewManager {
         self.pending.borrow_mut().remove(&tab_id);
         self.creating.borrow_mut().remove(&tab_id);
         self.pending_https_upgrades.borrow_mut().remove(&tab_id);
+        self.counted_ad_urls.borrow_mut().remove(&tab_id);
         if *self.active_visible_tab.borrow() == Some(tab_id) {
             *self.active_visible_tab.borrow_mut() = None;
         }
@@ -1211,6 +1452,7 @@ impl WebViewManager {
             unsafe {
                 let _ = tc.controller.Close();
             }
+            self.mem_cache.borrow_mut().0 = None;
         }
     }
 
@@ -1222,6 +1464,8 @@ impl WebViewManager {
         self.close_extension_popup();
         self.pending.borrow_mut().clear();
         self.downloads.borrow_mut().clear();
+        self.counted_ad_urls.borrow_mut().clear();
+        self.mem_cache.borrow_mut().0 = None;
         let drained: Vec<TabController> = self
             .controllers
             .borrow_mut()
@@ -1508,7 +1752,13 @@ impl WebViewManager {
                 let locale = crate::i18n::Lang::from_code(&self.language).webview_locale();
                 opts.set_language(locale.to_string());
             }
-            let mut args = Vec::new();
+            let mut args = vec![
+                "--process-per-site".to_string(),
+                "--mse-video-buffer-size-limit-mb=60".to_string(),
+                "--mse-audio-buffer-size-limit-mb=6".to_string(),
+                "--disable-features=msWebOOUI,msPdfOOUI".to_string(),
+                "--enable-features=BackForwardCache,BackForwardCacheSize:cache_size/2/foreground_cache_size/2,BackForwardCacheTimeToLiveControl:time_to_live_seconds/180".to_string(),
+            ];
             let tmp_cfg = AppConfig {
                 doh_provider: self.doh_provider.clone(),
                 custom_doh_url: self.custom_doh_url.clone(),
@@ -1526,7 +1776,9 @@ impl WebViewManager {
                 args.push("--autoplay-policy=document-user-activation-required".to_string());
             }
             if self.reduce_ssd_writes {
-                args.push("--disk-cache-size=1048576 --media-cache-size=1048576".to_string());
+                args.push("--disk-cache-size=1 --media-cache-size=1 --disable-gpu-shader-disk-cache".to_string());
+            } else {
+                args.push("--disk-cache-size=104857600".to_string());
             }
             if !args.is_empty() {
                 opts.set_additional_browser_arguments(args.join(" "));
@@ -1621,6 +1873,8 @@ impl WebViewManager {
         let bg_color = self.bg_color;
         let cosmetic_enabled = Rc::clone(&self.cosmetic_enabled);
         let darken_websites = Rc::clone(&self.darken_websites);
+        let preferred_dark = Rc::clone(&self.preferred_dark);
+        let counted_ad_urls = Rc::clone(&self.counted_ad_urls);
         let motion_prefs = Rc::clone(&self.motion_prefs);
         let shortcut_map = Rc::clone(&self.shortcut_map);
         let anti_adblock_enabled = Rc::clone(&self.anti_adblock_enabled);
@@ -1744,6 +1998,7 @@ impl WebViewManager {
 
                 let (fs, rm) = *motion_prefs.borrow();
                 apply_motion_cdp(&webview, fs, rm);
+                apply_preferred_color_scheme(&webview, *preferred_dark.borrow());
 
                 attach_handlers(
                     hwnd,
@@ -1753,6 +2008,7 @@ impl WebViewManager {
                     &webview,
                     &env_for_block,
                     &blocker,
+                    &counted_ad_urls,
                     &downloads,
                     &next_download_id,
                     &ask_download_location,
@@ -2009,6 +2265,7 @@ fn attach_handlers(
     webview: &ICoreWebView2,
     env: &ICoreWebView2Environment,
     blocker: &Rc<RefCell<Blocker>>,
+    counted_ad_urls: &Rc<RefCell<HashMap<u64, HashSet<String>>>>,
     downloads: &Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
     next_download_id: &Rc<RefCell<u64>>,
     ask_download_location: &Rc<RefCell<bool>>,
@@ -2038,6 +2295,7 @@ fn attach_handlers(
         let https_bypass_hosts = Rc::clone(https_bypass_hosts);
         let pending_https_upgrades = Rc::clone(pending_https_upgrades);
         let seen_media_nav = Rc::clone(&seen_media);
+        let counted_nav = Rc::clone(counted_ad_urls);
         let h = NavigationStartingEventHandler::create(Box::new(move |sender, args| {
             let Some(args) = args else { return Ok(()) };
             let mut uri = PWSTR::null();
@@ -2091,6 +2349,7 @@ fn attach_handlers(
                     let is_redir_nav = args.IsRedirected(&mut redir_flag).is_ok() && redir_flag.as_bool();
                     if !is_redir_nav {
                         seen_media_nav.borrow_mut().clear();
+                        counted_nav.borrow_mut().remove(&tab_id);
                     }
                     push_event(&events, hwnd, WebViewEvent::NavigationStarting { tab_id, url });
                 }
@@ -2107,6 +2366,7 @@ fn attach_handlers(
         let events = Rc::clone(events);
         let motion_prefs = Rc::clone(motion_prefs);
         let site_blocker = Rc::clone(blocker);
+        let counted_nc = Rc::clone(counted_ad_urls);
         let cosmetic_enabled = Rc::clone(cosmetic_enabled);
         let anti_adblock_enabled = Rc::clone(anti_adblock_enabled);
         let darken_websites = Rc::clone(darken_websites);
@@ -2159,9 +2419,18 @@ fn attach_handlers(
                         let _ = wv.ExecuteScript(&js_w, &noop);
                     }
                     if *darken_websites.borrow() {
-                        let js_w = HSTRING::from(DARKEN_CSS_JS);
-                        let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
-                        let _ = wv.ExecuteScript(&js_w, &noop);
+                        apply_smart_darken(&wv, true);
+                    }
+                    if nav_ok && !is_private {
+                        tally_shield_blocked(
+                            &wv,
+                            tab_id,
+                            is_private,
+                            hwnd,
+                            &site_blocker,
+                            &counted_nc,
+                            &events,
+                        );
                     }
                     let mut uri = PWSTR::null();
                     if wv.Source(&mut uri).is_ok() {
@@ -2243,6 +2512,7 @@ fn attach_handlers(
         let events = Rc::clone(events);
         let seen_media_sc = Rc::clone(&seen_media);
         let last_source_sc = Rc::clone(&last_source);
+        let counted_sc = Rc::clone(counted_ad_urls);
         let h = SourceChangedEventHandler::create(Box::new(move |sender, _args| {
             if let Some(wv) = sender {
                 let mut uri = PWSTR::null();
@@ -2256,6 +2526,7 @@ fn attach_handlers(
                                 prev.clear();
                                 prev.push_str(base);
                                 seen_media_sc.borrow_mut().clear();
+                                counted_sc.borrow_mut().remove(&tab_id);
                             }
                         }
                         push_event(&events, hwnd, WebViewEvent::SourceChanged { tab_id, url });
@@ -2676,10 +2947,27 @@ fn attach_handlers(
         }
     }
 
-    // Ad & Tracker request filter
+    // Ad & Tracker request filter: Private tabs run direct interception (MV3 extensions don't
+    // run in private mode); normal tabs let MV3 Shield block natively and only watch media URLs.
     unsafe {
-        let _ =
-            webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        if is_private {
+            let _ =
+                webview.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        } else {
+            let _ = webview
+                .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA);
+            for pat in [
+                w!("*m3u8*"),
+                w!("*mpd*"),
+                w!("*mp4*"),
+                w!("*webm*"),
+                w!("*m4a*"),
+                w!("*mp3*"),
+            ] {
+                let _ = webview
+                    .AddWebResourceRequestedFilter(pat, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+            }
+        }
     }
     {
         let events = Rc::clone(events);
@@ -2711,7 +2999,7 @@ fn attach_handlers(
                             env_clone.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))
                         {
                             let _ = args.SetResponse(&resp);
-                            push_event(&events, hwnd, WebViewEvent::AdBlocked { tab_id });
+                            push_event(&events, hwnd, WebViewEvent::AdBlocked { tab_id, count: 1 });
                         }
                     }
                 } else if let Some(url) = req_url {
@@ -2988,13 +3276,12 @@ fn is_local_or_private_host(host: &str) -> bool {
 }
 
 /// Upgrades public `http://` URLs to `https://` unless the host is local/private or bypassed.
-fn sum_process_tree_working_set_mb(root_pids: &HashSet<u32>) -> f64 {
+fn sum_process_tree_private_mb(root_pids: &HashSet<u32>) -> f64 {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     unsafe {
@@ -3027,12 +3314,8 @@ fn sum_process_tree_working_set_mb(root_pids: &HashSet<u32>) -> f64 {
                 continue;
             }
             if let Ok(hproc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let mut pmc = PROCESS_MEMORY_COUNTERS {
-                    cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                    ..Default::default()
-                };
-                if K32GetProcessMemoryInfo(hproc, &mut pmc, pmc.cb).as_bool() {
-                    total_bytes = total_bytes.saturating_add(pmc.WorkingSetSize as u64);
+                if let Some(bytes) = process_private_working_set_bytes(hproc) {
+                    total_bytes = total_bytes.saturating_add(bytes);
                 }
                 let _ = CloseHandle(hproc);
             }
@@ -3175,5 +3458,11 @@ mod tests {
         // Non-ASCII strings whose byte index 7 falls inside a multi-byte char must never panic
         assert!(upgrade_http_to_https_if_eligible("データテストテスト", &bypassed).is_none());
         assert!(upgrade_http_to_https_if_eligible("https://日本語.jp/", &bypassed).is_none());
+    }
+
+    #[test]
+    fn current_app_memory_returns_positive_private_mb() {
+        let mb = current_app_memory_mb();
+        assert!(mb.is_finite() && mb > 0.1 && mb < 4096.0, "unexpected app mb: {mb}");
     }
 }
