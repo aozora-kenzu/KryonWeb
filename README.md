@@ -2,7 +2,7 @@
   <img src="assets/logo.png" width="96" alt="KryonWeb Icon" />
 </p>
 
-<h1 align="center">KryonWeb v1 (v1.0.1)</h1>
+<h1 align="center">KryonWeb v1 (v1.0.2)</h1>
 
 <p align="center">
   Fast, lightweight, privacy-focused Windows desktop web browser built with Rust, Win32/GDI+, and Microsoft Edge WebView2.
@@ -41,35 +41,37 @@
 
 ## Screenshots
 
-| First-Run Welcome Tour | Extensions Manager |
+| First-Run Welcome Tour (12 Languages) | Extensions & Built-in Catalog |
 | :---: | :---: |
 | ![First-Run Welcome Tour](docs/screenshots/welcome-tour.png) | ![Extensions Manager](docs/screenshots/extensions.png) |
-| **Appearance, 12 Themes & AMOLED Mode** | **Account & Google Drive Sync** |
-| ![Appearance Settings](docs/screenshots/settings-appearance.png) | ![Account and Data](docs/screenshots/settings-account.png) |
-| **Performance Monitor & Memory Limit** | **About & Portable Auto-Updater** |
-| ![Performance Monitor](docs/screenshots/settings-performance.png) | ![About & Updates](docs/screenshots/settings-about.png) |
+| **Appearance, 12 Themes & AMOLED Mode** | **Privacy Shield, HTTPS-First & Adblock** |
+| ![Appearance Settings](docs/screenshots/settings-appearance.png) | ![Privacy Settings](docs/screenshots/settings-privacy.png) |
+| **Performance & Carbon Footprint Meter** | **Customizable Keyboard Shortcuts** |
+| ![Performance Monitor](docs/screenshots/settings-performance.png) | ![Keyboard Shortcuts](docs/screenshots/settings-shortcuts.png) |
+| **Account, Profiles & Full Backup** | **About & Portable Auto-Updater** |
+| ![Account and Data](docs/screenshots/settings-account.png) | ![About & Updates](docs/screenshots/settings-about.png) |
 
 ## Highlights
 
-- **Safari-Inspired Unified Header & Flexible Tabs:** Clean integrated toolbar with Windows Minimize / Maximize / Close anchored on the far right, recessed tab strip, and optional collapsible vertical tabs with color-coded groups.
-- **4-Step First-Run Welcome Tour:** Frameless DPI-aware onboarding with cached aurora backdrop, 50-particle animation, instant 6-language pill switcher (`EN`, `ID`, `ES`, `ZH`, `VI`, `RU`), live wallpaper/theme/`AMOLED` preview, search & memory limit preferences, and **Replay** trigger in *Settings → About*.
-- **Lean Native Footprint (~9.3 MB Self-Contained):** Single native host binary powered by GDI+ double-buffered rendering, **17 embedded WebP wallpapers**, built-in **BotSec Password Manager v2.0.0**, and embedded **Hugeicons** SVGs (zero CDN), running with `asInvoker` (zero UAC elevation) in both Portable and Installer modes.
-- **Custom Themed Context Menus & Start Page Search:** Full custom right-click menus across the address bar, Start Page hero search input, tabs, bookmarks, and WebView2 pages (with keyboard navigation `Up`/`Down`/`Home`/`End`/`Enter`/`Esc`), paired with a 92 px live clock and independent hero search bar on New Tab.
-- **Privacy, Ad Shield & Hardened Password Vault:** Built-in ad/tracker blocker with custom ABP-style filter rules, cosmetic script, 8 DNS-over-HTTPS presets, `Ember tab` auto-expiring private tabs with per-PID isolated folders, Windows DPAPI-encrypted password vault with masked password prompt (`ES_PASSWORD`), strict origin-checked autofill, automatic 30-second clipboard cleanup, corrupt-file `.bak` protection, and custom in-app security confirmation before launching downloaded executables.
-- **Optional Google Sign-In & Drive Sync:** OAuth 2.0 PKCE loopback sign-in (3-minute timeout, fail-hard OS CSPRNG, rate-limited Cloudflare Worker `/token` relay) syncing bookmarks, history, and preferences to your own Google Drive `appDataFolder`.
-- **Smooth Motion Control & Portable Auto-Updater:** Persistent `Force smooth animations` (default ON) and mutually exclusive `Reduced motion` applied instantly via WebView2 CDP `Emulation.setEmulatedMedia`, plus a GitHub Releases updater with `.sha256` verification, unique per-PID helper script, registry `DisplayVersion` sync (installed mode), and atomic self-replace without touching `data/`.
+- **Safari-Inspired Unified Header & Flexible Tabs:** Clean integrated toolbar with Windows Minimize / Maximize / Close anchored on the far right, recessed tab strip, collapsible vertical tabs, and **Tab Groups with drag-and-drop** reordering.
+- **4-Step First-Run Welcome Tour:** Frameless DPI-aware onboarding with cached aurora backdrop, 50-particle animation, instant **12-language pill switcher** (`EN`, `ID`, `ES`, `ZH`, `VI`, `RU`, `JA`, `KO`, `DE`, `FR`, `PT`, `AR`), live wallpaper/theme/`AMOLED` preview, search & memory limit preferences, and **Replay** trigger in *Settings → About*.
+- **Lean Native Footprint (~4.6 MB Self-Contained):** Single native host binary powered by GDI+ double-buffered rendering, **16 compressed `1600×900` WebP wallpapers + Dynamic Sky + Blank**, built-in **BotSec Password Manager v2.0.0**, and embedded **Hugeicons** SVGs (zero CDN), running with `asInvoker` (zero UAC elevation) in both Portable and Installer modes.
+- **MV3 Shield, HTTPS-First & Smart Auto-Dark:** Built-in **EasyList + EasyPrivacy MV3 `declarativeNetRequest` compiler** (`ads.json` + `hide.css`) with pre-load YouTube player response ad scrubbing, post-load Shield blocked counter, anti-adblock overlay dismisser, **HTTPS-First** auto-upgrade with fallback, and luminance-aware **Smart Auto-Dark** (`Emulation.setAutoDarkModeOverride` + `SetPreferredColorScheme`).
+- **Privacy, DoH & Hardened Password Vault:** 8 DNS-over-HTTPS presets, `Ember tab` auto-expiring private tabs with per-PID isolated folders, native Windows notifications, Windows DPAPI-encrypted password vault with masked password prompt (`ES_PASSWORD`), strict origin-checked autofill, automatic 30-second clipboard cleanup, corrupt-file `.bak` protection, and custom in-app security confirmation before launching downloaded executables.
+- **Multi-Profile, Full Backup & Google Drive Sync:** Independent browser profiles (`--profile=<id>`), 1-file `.kryonbackup` full backup/restore, plus optional Google Sign-In (OAuth 2.0 PKCE loopback via rate-limited Cloudflare Worker `/token` relay) syncing bookmarks, history, and preferences to your own Google Drive `appDataFolder`.
+- **Accurate RAM Meter, Carbon Meter & Auto-Updater:** **Private Working Set** RAM meter matching Windows Task Manager, WebView2 memory tuning (`--process-per-site`, `SetMemoryUsageTargetLevel`, post-load V8 GC), **SWD v4 Carbon Footprint Meter**, `Force smooth animations` / `Reduced motion` CDP toggles, and GitHub Releases updater with `.sha256` verification and atomic self-replace without touching `data/`.
 
 ## Supported Capabilities
 
-- **Tab & Session Management:** Pinning, duplicate, close others, reopen closed (`Ctrl+Shift+T`), mute indicator, collapsible color-coded groups, idle tab sleeping, `Douse` memory relief, multi-window support, and `data/window-state.json` persistence validated against active monitor bounds.
-- **Docked Side Panel:** Bookmarks (with folder tree & context menus), History, Downloads (Pause/Resume/Cancel + custom executable confirmation modal), Passwords (DPAPI vault + CSV import + origin-checked autofill), On-Demand Translate, Media controls (Play/Pause, Mute, PiP, speed), Quick Notes, Extensions, and Quick Settings.
-- **Extensions Support:** Ships with built-in **BotSec Password Manager v2.0.0** (enabled and pinned in the toolbar by default, non-removable), and supports local `.crx` packages, unpacked extension folders, or Chrome Web Store downloads with path-traversal and ZIP-bomb protection.
-- **Omnibox, Zoom & Web App Shortcuts:** Firefox-style inline URL host autofill with live OpenSearch suggestions, per-tab zoom indicator pill in the address bar (click to reset), and standalone frameless taskbar Web Apps that cleanly forward external links to the parent KryonWeb browser.
-- **Data Portability & Localization:** HTML bookmarks import/export, Chromium/Edge/Brave/Firefox bookmark import, Chrome/Bitwarden CSV password import, and 6 built-in UI languages (`English`, `Indonesia`, `Español`, `中文`, `Tiếng Việt`, `Русский`).
+- **Tab & Session Management:** Pinning, duplicate, close others, reopen closed (`Ctrl+Shift+T`), mute indicator, collapsible color-coded **Tab Groups with drag-and-drop**, idle tab sleeping, `Douse` memory relief, multi-window mode (isolated secondary windows without overwriting primary session/config), and `data/window-state.json` persistence validated against active monitor bounds.
+- **Docked Side Panel & Media Sniffer:** Bookmarks (with folder tree & custom context menus), History, Downloads (live speed/ETA + Pause/Resume/Cancel + custom executable confirmation modal), Passwords (DPAPI vault + CSV import + origin-checked autofill), On-Demand Translate, **Media Sniffer & Stream Downloader** (Play/Pause, Mute, PiP, speed), Quick Notes, Extensions, and Quick Settings.
+- **Extensions Support & Catalog:** Ships with built-in **BotSec Password Manager v2.0.0** (enabled and pinned in the toolbar by default, non-removable), **8-item Curated Extensions Catalog**, local `.crx` packages, unpacked extension folders, and Chrome Web Store downloads with path-traversal and ZIP-bomb protection.
+- **Shortcuts, Zoom, DevTools & Web App Shortcuts:** **Customizable keyboard shortcuts** in *Settings → Shortcuts*, themed F12 DevTools, Firefox-style inline URL host autofill with live OpenSearch suggestions, per-tab zoom indicator pill in the address bar (click to reset), and standalone frameless taskbar Web Apps that cleanly forward external links to the parent KryonWeb browser.
+- **Data Portability & Localization:** **1-file `.kryonbackup` backup & restore**, HTML bookmarks import/export, Chromium/Edge/Brave/Firefox bookmark import, Chrome/Bitwarden CSV password import, and **12 built-in UI languages** (`EN`, `ID`, `ES`, `ZH`, `VI`, `RU`, `JA`, `KO`, `DE`, `FR`, `PT`, `AR`).
 
 ## Portable & Installer Setup
 
-- **Portable Mode (default):** Download `KryonWeb.exe` (or extract `KryonWeb-v1.0.1-win-x64-portable.zip`) into any writable folder and run it directly:
+- **Portable Mode (default):** Download `KryonWeb.exe` (or extract `KryonWeb-v1.0.2-win-x64-portable.zip`) into any writable folder and run it directly:
 
 ```text
 KryonWeb/
@@ -79,14 +81,19 @@ KryonWeb/
     |-- config.json
     |-- window-state.json
     |-- session.json
+    |-- profiles.json
+    |-- profiles/
     |-- bookmarks.json
     |-- history.json
     |-- downloads.json
+    |-- carbon.json
     |-- notes.json
     |-- passwords.vault      (Windows DPAPI-encrypted password vault)
     |-- account.vault        (Windows DPAPI-encrypted Google OAuth tokens)
+    |-- shield/              (compiled EasyList/EasyPrivacy MV3 DNR package)
     |-- extensions.json
     |-- extensions/
+    |-- favicons/
     |-- updates/
     |-- webapps/
     `-- webview2/
@@ -107,7 +114,7 @@ build.bat --no-pause
 This runs the full workspace unit test suite (`cargo test --workspace`) and outputs:
 - `dist\win-x64\KryonWeb.exe` + `KryonWeb.exe.sha256`
 - `dist\win-x64\KryonWeb-Setup.exe` + `KryonWeb-Setup.exe.sha256`
-- `dist\win-x64\KryonWeb-v1.0.1-win-x64-portable.zip` + `KryonWeb-v1.0.1-win-x64-portable.zip.sha256`
+- `dist\win-x64\KryonWeb-v1.0.2-win-x64-portable.zip` + `KryonWeb-v1.0.2-win-x64-portable.zip.sha256`
 
 ## Solution Architecture
 
@@ -117,12 +124,12 @@ KryonWeb/
 |   |-- app.rs               (Win32 window loop, tab/panel/page/tour routing, async queue, shortcuts)
 |   |-- ui.rs, pages.rs, panel.rs, popup.rs, dialog.rs, welcome.rs
 |   |                        (Unified header, Start Page, Settings/Extensions, side panel, popups, modals, Welcome Tour)
-|   |-- gfx.rs, brand_ui.rs, svg_icon.rs, wallpaper.rs, theme.rs, i18n.rs
-|   |                        (GDI+ renderer, shared branding UI, Hugeicons SVGs, 17 WebP wallpapers, 12 themes, 6 languages)
-|   |-- engine.rs, blocker.rs, extensions.rs, downloads.rs, translate.rs, webapp.rs
-|   |                        (WebView2 controller manager, ad blocker, CRX/ZIP extractor, downloads, translator, Web Apps)
-|   `-- config.rs, data.rs, passwords.rs, sync.rs, updater.rs, crypto.rs, http.rs, default_browser.rs, instance.rs
-|                            (Atomic storage, DPAPI vault, Google PKCE/Drive sync, WinHttp client, GitHub updater)
+|   |-- gfx.rs, brand_ui.rs, svg_icon.rs, wallpaper.rs, theme.rs, i18n.rs, i18n_extra.rs
+|   |                        (GDI+ renderer, shared branding UI, Hugeicons SVGs, 16 WebP wallpapers + Dynamic Sky, 12 themes, 12 languages)
+|   |-- engine.rs, blocker.rs, filter_compiler.rs, extensions.rs, downloads.rs, media.rs, translate.rs, webapp.rs, devtools.rs, notify.rs, shortcuts.rs
+|   |                        (WebView2 controller manager, MV3 Shield compiler, CRX/ZIP extractor, downloads, media sniffer, translator, Web Apps, DevTools, notifications, shortcuts)
+|   `-- config.rs, data.rs, backup.rs, profiles.rs, carbon.rs, favicon.rs, passwords.rs, sync.rs, updater.rs, crypto.rs, http.rs, default_browser.rs, instance.rs
+|                            (Atomic storage, .kryonbackup, multi-profile, SWD v4 carbon meter, favicons, DPAPI vault, Google PKCE/Drive sync, WinHttp client, GitHub updater)
 |-- setup/                   (Native Rust per-user installer & uninstaller embedding KryonWeb.exe)
 |-- worker/                  (Rate-limited Cloudflare Worker OAuth token relay keeping GOOGLE_CLIENT_SECRET server-side)
 |-- assets/                  (App icons, asInvoker manifest, Hugeicons SVGs, 17 WebP wallpapers, helper scripts)

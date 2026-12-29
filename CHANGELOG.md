@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-30
+MV3 Shield, Tab Groups, Multi-Profile, 12 Languages, Carbon Meter, and Major Size/RAM/Bug Fixes
+
+### Added
+- **Tab Groups & Drag-and-Drop:** Reorder tabs and entire color-coded group blocks smoothly with visual drop indicators and improved group-boundary snapping.
+- **EasyList + EasyPrivacy MV3 Shield (`src/filter_compiler.rs`):** Compiles `easylist.txt`, `easyprivacy.txt`, and custom filters into a scriptless MV3 `declarativeNetRequest` package (`ads.json` + `hide.css`) plus `hosts.txt` / `sites.txt` with live update controls and global/per-site exception support.
+- **HTTPS-First Mode & Anti-Adblock Dismisser:** Automatic HTTP→HTTPS upgrade with redirect-loop prevention and fallback (`OPERATION_CANCELED`-safe), plus anti-adblock overlay removal (`assets/anti_adblock.js`).
+- **Media Sniffer & Stream Downloader (`src/media.rs`):** Targeted WebView2 media stream detection with engine-side deduplication and SPA reset, downloadable directly from the Media side panel.
+- **Multi-Profile Switcher (`src/profiles.rs`):** Create, switch, and delete isolated profiles (`--profile=<id>`) with running-window delete protection and live `profiles.json` reloading.
+- **1-File `.kryonbackup` Backup & Restore (`src/backup.rs`):** Checksum-verified backup and live restore of config, bookmarks, history, notes, and custom filters.
+- **Carbon Footprint Meter SWD v4 (`src/carbon.rs`):** Tracks estimated CO2e emissions, eco grade badge (`A+` to `F`), and Shield savings in *Settings → Performance*.
+- **12-Language Localization (`src/i18n.rs`, `src/i18n_extra.rs`):** Expanded UI and Welcome Tour pill grid from 6 to 12 complete languages (`EN`, `ID`, `ES`, `ZH`, `VI`, `RU`, `JA`, `KO`, `DE`, `FR`, `PT`, `AR`).
+- **Curated Extensions Catalog, Customizable Shortcuts, Live Download ETA, Direct Bookmark Favicons, Themed F12 DevTools, Dynamic Sky Wallpaper & Native Windows Notifications.**
+
+### Changed
+- **Binary Size Cut by ~52% (`9.77 MB → 4.64 MB`):** Re-encoded all 16 embedded WebP wallpapers from `2048×1152` (`6.00 MB`) to crisp `1600×900` (`0.97 MB`, `-83.9%`), reducing `KryonWeb-Setup.exe` to `~5.8 MB` and the portable zip to `~3.4 MB`.
+- **Accurate Private Working Set RAM Meter & WebView2 Tuning:** Switched RAM reporting from `WorkingSetSize` to `PROCESS_MEMORY_COUNTERS_EX2::PrivateWorkingSetSize` (matching Windows Task Manager), added `--process-per-site`, bounded MSE/BFCache flags, `100 MB` disk cache cap, `SetMemoryUsageTargetLevel(LOW/NORMAL)`, post-load `HeapProfiler.collectGarbage`, and targeted media IPC filters on normal tabs.
+- **Compacted Host RAM Footprint:** Replaced `Blocker` domain `HashSet<String>` and site cosmetic `HashMap`s with sorted FNV-1a `u64` hashes and streaming `sites.txt` lookup; capped favicon (`96`) and tab preview (`6` × `320×186`) caches with automatic trim on minimize and tab switch.
+- **Refreshed Screenshots:** Updated all 7 README screenshots (`1280×800`) and added `settings-privacy.png` and `settings-shortcuts.png`.
+
+### Fixed
+- **YouTube Ad Stall Fix (`assets/cosmetic.js`, `src/engine.rs`):** Registered `COSMETIC_JS` via `AddScriptToExecuteOnDocumentCreated` (with live toggle removal) to strip `adPlacements`/`adSlots`/`playerAds`/`adBreakHeartbeatParams` before YouTube's player reads them, plus auto-recovery via `player.loadVideoById()` if a blocked ad stream ever stalls on a yellow spinner.
+- **KryonWeb Shield Counter Fix:** Added post-load resource-timing tally on normal tabs (deduplicated per tab) so the Shield badge counts MV3 DNR blocked requests instead of staying at `0`.
+- **Smart Auto-Dark Mode ("Darken Websites"):** Replaced CSS `invert(0.92)` (which flipped dark sites like GitHub/YouTube to light) with CDP `Emulation.setAutoDarkModeOverride`, 6×5 luminance detection, and synced `SetPreferredColorScheme`.
+- **Multi-Window & Fullscreen Fixes:** Prevented secondary `--new-window` instances from duplicating the old session or overwriting `session.json` / `config.json` / `window-state.json`, and prevented closing from fullscreen from saving `maximized: true`.
+- **Audit Batches 1–3:** Fixed UTF-8 boundary panics, use-after-`GdiplusShutdown`, dead settings wiring (`stop_autoplay`, `reduce_ssd_writes`, `ask_download_location`, `windows_notifications`, `doh`, `hardware_acceleration`, `language`, `extensions_enabled`, `SavePage`), `LR_SHARED` icon handles, `copy_to_clipboard` `GlobalFree` leak, `WM_SETTINGCHANGE` live theme sync, `WM_DPICHANGED` in setup, `TabManager` group contiguity/wake/pin-prune/move fixes, responsive segmented controls, and narrow-width layout polish.
+
 ## [1.0.1] - 2026-12-29
 Built-in BotSec Password Manager, Firefox zoom bar, and Web App link routing
 
