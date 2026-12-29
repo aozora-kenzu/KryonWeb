@@ -623,6 +623,21 @@ strings! {
     "warn_open_exec_title" => ["Security Warning", "Peringatan Keamanan", "Advertencia de seguridad", "安全警告", "Cảnh báo bảo mật", "Предупреждение безопасности"],
     "warn_open_exec_body" => ["This is an executable or script file. Only open it if you trust the source. Run this file now?", "Ini adalah file aplikasi atau skrip. Hanya buka jika Anda memercayai sumbernya. Jalankan file ini sekarang?", "Este es un archivo ejecutable o script. Ábrelo solo si confías en su origen. ¿Ejecutar ahora?", "这是一个可执行文件或脚本。仅在信任来源时打开。确定要立即运行吗？", "Đây là tệp thực thi hoặc tập lệnh. Chỉ mở khi bạn tin cậy nguồn tải. Chạy tệp này ngay?", "Это исполняемый файл или скрипт. Открывайте его только из надёжного источника. Запустить файл?"],
     "open_anyway" => ["Run file", "Jalankan file", "Ejecutar", "运行文件", "Chạy tệp", "Запустить"],
+
+    // Tahap 3: Media Sniffer, Multi-Profile, Curated Extensions Catalog
+    "media_detected_title" => ["Detected media", "Media terdeteksi", "Medios detectados", "检测到的媒体", "Phương tiện phát hiện", "Найденные медиа"],
+    "media_scan_btn" => ["Scan page", "Pindai halaman", "Escanear página", "扫描页面", "Quét trang", "Сканировать"],
+    "media_download_btn" => ["Download", "Unduh", "Descargar", "下载", "Tải xuống", "Скачать"],
+    "media_copy_url" => ["Copy URL", "Salin URL", "Copiar URL", "复制链接", "Sao chép URL", "Копировать URL"],
+    "media_none_detected" => ["No downloadable media detected yet.", "Belum ada media terdeteksi.", "Aún no se han detectado medios.", "暂未检测到可下载媒体。", "Chưa phát hiện phương tiện nào.", "Медиафайлы пока не обнаружены."],
+    "profiles_heading" => ["Profiles", "Profil", "Perfiles", "配置文件", "Hồ sơ", "Профили"],
+    "new_profile_btn" => ["New profile", "Profil baru", "Nuevo perfil", "新建配置文件", "Hồ sơ mới", "Новый профиль"],
+    "open_profile_btn" => ["Open", "Buka", "Abrir", "打开", "Mở", "Открыть"],
+    "active_badge" => ["Active", "Aktif", "Activo", "当前使用", "Đang dùng", "Активен"],
+    "ext_catalog_title" => ["Recommended Extensions", "Ekstensi Rekomendasi", "Extensiones recomendadas", "推荐扩展", "Tiện ích đề xuất", "Рекомендуемые расширения"],
+    "ext_catalog_desc" => ["One-click install directly from Chrome Web Store", "Pasang satu klik langsung dari Chrome Web Store", "Instalación en un clic desde Chrome Web Store", "直接从 Chrome 应用商店一键安装", "Cài đặt một nhấp từ Chrome Web Store", "Установка в один клик из Chrome Web Store"],
+    "ext_install_btn" => ["Install", "Pasang", "Instalar", "安装", "Cài đặt", "Установить"],
+    "ext_installed_badge" => ["Installed", "Terpasang", "Instalada", "已安装", "Đã cài", "Установлено"],
 }
 
 #[cfg(test)]

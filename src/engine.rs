@@ -60,6 +60,7 @@ pub enum ScriptTag {
     TranslateRestore,
     Autofill,
     MediaAction,
+    MediaScan,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +105,10 @@ pub enum WebViewEvent {
     },
     AdBlocked {
         tab_id: u64,
+    },
+    MediaDetected {
+        tab_id: u64,
+        item: crate::media::DetectedMedia,
     },
     AudioStateChanged {
         tab_id: u64,
@@ -2302,19 +2307,22 @@ fn attach_handlers(
         let h: ICoreWebView2WebResourceRequestedEventHandler =
             WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
                 let Some(args) = args else { return Ok(()) };
-                let should_block = unsafe {
+                let req_url = unsafe {
                     if let Ok(req) = args.Request() {
                         let mut uri = PWSTR::null();
                         if req.Uri(&mut uri).is_ok() {
-                            let url = pwstr_to_string(uri);
-                            blocker.borrow().should_block(&url)
+                            Some(pwstr_to_string(uri))
                         } else {
-                            false
+                            None
                         }
                     } else {
-                        false
+                        None
                     }
                 };
+                let should_block = req_url
+                    .as_deref()
+                    .map(|u| blocker.borrow().should_block(u))
+                    .unwrap_or(false);
                 if should_block {
                     unsafe {
                         if let Ok(resp) =
@@ -2323,6 +2331,10 @@ fn attach_handlers(
                             let _ = args.SetResponse(&resp);
                             push_event(&events, hwnd, WebViewEvent::AdBlocked { tab_id });
                         }
+                    }
+                } else if let Some(url) = req_url {
+                    if let Some(item) = crate::media::classify_media_url(&url) {
+                        push_event(&events, hwnd, WebViewEvent::MediaDetected { tab_id, item });
                     }
                 }
                 Ok(())

@@ -134,6 +134,7 @@ enum AsyncResult {
     OmniSuggestions { seq: u64, query: String, suggestions: Vec<String> },
     FilterListsUpdated { manual: bool, result: Result<crate::filter_compiler::ShieldMeta, String> },
     BookmarkFaviconLoaded { host: String, bytes: Vec<u8> },
+    MediaDownloaded { id: u64, filename: String, url: String, result: Result<(std::path::PathBuf, usize), String> },
 }
 
 thread_local! {
@@ -178,6 +179,9 @@ pub struct App {
     theme: Theme,
     tabs: TabManager,
     bookmarks: BookmarkStore,
+    profiles: crate::profiles::ProfileStore,
+    tab_media: HashMap<u64, Vec<crate::media::DetectedMedia>>,
+    next_media_dl_id: u64,
     collapsed_bm_folders: HashSet<String>,
     bm_folder_anchor_rc: Option<RECT>,
     history: HistoryStore,
@@ -321,6 +325,7 @@ impl App {
         let lang = Lang::from_code(&config.language);
         let theme = theme::resolved_theme(&config.theme_id, &config.color_mode);
         let bookmarks = BookmarkStore::load(&storage.bookmarks_path());
+        let profiles = crate::profiles::ProfileStore::load(&storage.base_root);
         let history = HistoryStore::load(&storage.history_path());
         let downloads = DownloadStore::load(&storage.downloads_path());
         let passwords = PasswordVault::load(&storage.vault_path());
@@ -552,6 +557,9 @@ impl App {
             theme,
             tabs,
             bookmarks,
+            profiles,
+            tab_media: HashMap::new(),
+            next_media_dl_id: 1_000_000,
             collapsed_bm_folders: HashSet::new(),
             bm_folder_anchor_rc: None,
             history,
@@ -1074,14 +1082,19 @@ impl App {
             return;
         }
         let tab = self.tabs.active();
-        let title = if is_newtab_url(&tab.url) {
-            if tab.is_private { format!("{} — KryonWeb", tr(self.lang, "ember_tab")) } else { "KryonWeb".to_string() }
-        } else if is_settings_url(&tab.url) {
-            format!("{} — KryonWeb", tr(self.lang, "settings"))
-        } else if is_extensions_url(&tab.url) {
-            format!("{} — KryonWeb", tr(self.lang, "extensions"))
+        let prof_suffix = if self.storage.profile_id != crate::profiles::DEFAULT_PROFILE_ID {
+            format!(" ({})", self.profiles.display_name(&self.storage.profile_id))
         } else {
-            format!("{} — KryonWeb", tab.display_title())
+            String::new()
+        };
+        let title = if is_newtab_url(&tab.url) {
+            if tab.is_private { format!("{} — KryonWeb{prof_suffix}", tr(self.lang, "ember_tab")) } else { format!("KryonWeb{prof_suffix}") }
+        } else if is_settings_url(&tab.url) {
+            format!("{} — KryonWeb{prof_suffix}", tr(self.lang, "settings"))
+        } else if is_extensions_url(&tab.url) {
+            format!("{} — KryonWeb{prof_suffix}", tr(self.lang, "extensions"))
+        } else {
+            format!("{} — KryonWeb{prof_suffix}", tab.display_title())
         };
         unsafe { let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title)); }
     }
@@ -1348,6 +1361,7 @@ impl App {
             self.tab_favicons.remove(&removed_id);
             self.tab_favicon_pngs.remove(&removed_id);
             self.tab_previews.remove(&removed_id);
+            self.tab_media.remove(&removed_id);
             self.engine.close_tab(removed_id);
             self.zoom_pct = self.tabs.active().zoom_pct;
             self.update_layout();
@@ -2258,6 +2272,8 @@ impl App {
             PopupAction::ProfileSignOut => self.handle_page_action(PageAction::GoogleSignOut),
             PopupAction::ProfileSyncNow => self.handle_page_action(PageAction::GoogleSyncNow),
             PopupAction::ProfileToggleSync => self.handle_page_action(PageAction::ToggleGoogleSync),
+            PopupAction::SwitchProfile(id) => self.switch_to_profile(&id),
+            PopupAction::CreateProfile => self.create_new_profile(),
             PopupAction::OpenAccountSettings => self.open_internal_tab("kryon://settings#account"),
             PopupAction::DouseOtherTabs => {
                 let n = self.douse_other_tabs_now();
@@ -2939,6 +2955,16 @@ impl App {
             PageAction::LoadExtensionCrx => self.handle_panel_action(PanelAction::InstallExtensionCrx),
             PageAction::LoadExtensionFolder => self.load_extension_from_folder(),
             PageAction::OpenChromeWebStore => self.open_new_tab("https://chromewebstore.google.com", false),
+            PageAction::InstallCuratedExtension(ext_id) => {
+                if self.extensions.items.iter().any(|e| e.id == ext_id) {
+                    self.show_toast("Extension is already installed.", ToastKind::Info);
+                } else {
+                    self.start_install_store_extension(ext_id, None);
+                }
+            }
+            PageAction::SwitchProfile(id) => self.switch_to_profile(&id),
+            PageAction::CreateProfile => self.create_new_profile(),
+            PageAction::DeleteProfile(id) => self.delete_profile(&id),
             PageAction::PinExtension(i) => {
                 if let Some(pinned) = self.extensions.toggle_pin(i) {
                     let name = self.extensions.items[i].name.clone();
@@ -2969,6 +2995,79 @@ impl App {
             PageAction::RemoveExtension(i) => self.remove_extension_safe(i),
         }
         self.invalidate();
+    }
+
+    fn record_tab_media(&mut self, tab_id: u64, item: crate::media::DetectedMedia) -> bool {
+        let list = self.tab_media.entry(tab_id).or_default();
+        if list.iter().any(|existing| existing.url == item.url) {
+            return false;
+        }
+        if list.len() >= 24 {
+            list.remove(0);
+        }
+        list.push(item);
+        true
+    }
+
+    fn switch_to_profile(&mut self, id: &str) {
+        if id == self.storage.profile_id {
+            return;
+        }
+        let name = self.profiles.display_name(id);
+        match crate::profiles::ProfileStore::spawn_profile_window(id) {
+            Ok(()) => self.show_toast(&format!("Opened profile '{name}'."), ToastKind::Success),
+            Err(e) => self.show_toast(&format!("Failed to open profile: {e}"), ToastKind::Error),
+        }
+    }
+
+    fn create_new_profile(&mut self) {
+        let Some(name) = self.prompt("New Profile", "Profile name (e.g. Work, Personal):", "") else {
+            return;
+        };
+        let mut store = crate::profiles::ProfileStore::load(&self.storage.base_root);
+        let prof = match store.create_profile(&name) {
+            Ok(p) => p,
+            Err(e) => {
+                self.show_toast(&e, ToastKind::Warning);
+                return;
+            }
+        };
+        if let Err(e) = store.save(&self.storage.base_root) {
+            self.show_toast(&format!("Failed to save profile: {e}"), ToastKind::Error);
+            return;
+        }
+        self.profiles = store;
+        let _ = crate::profiles::ProfileStore::spawn_profile_window(&prof.id);
+        self.show_toast(&format!("Created & opened profile '{}'.", prof.name), ToastKind::Success);
+    }
+
+    fn delete_profile(&mut self, id: &str) {
+        if id == crate::profiles::DEFAULT_PROFILE_ID || id == self.storage.profile_id {
+            self.show_toast("Cannot delete the Default or active profile.", ToastKind::Warning);
+            return;
+        }
+        let name = self.profiles.display_name(id);
+        if !confirm_dialog(
+            self.hwnd,
+            "Delete Profile",
+            &format!("Delete profile '{name}' and all of its local browsing data?"),
+            "Delete",
+            "Cancel",
+            true,
+            self.theme,
+            self.effective_dpi(),
+        ) {
+            return;
+        }
+        let mut store = crate::profiles::ProfileStore::load(&self.storage.base_root);
+        match store.delete_profile(id, &self.storage.base_root) {
+            Ok(()) => {
+                let _ = store.save(&self.storage.base_root);
+                self.profiles = store;
+                self.show_toast(&format!("Deleted profile '{name}'."), ToastKind::Info);
+            }
+            Err(e) => self.show_toast(&e, ToastKind::Error),
+        }
     }
 
     fn open_devtools_themed(&self, tab_id: u64) {
@@ -3238,6 +3337,25 @@ impl App {
                         self.host_favicons.insert(host, img);
                     }
                 }
+                AsyncResult::MediaDownloaded { id, filename, url, result } => {
+                    match result {
+                        Ok((saved_path, bytes)) => {
+                            let path_str = saved_path.to_string_lossy().to_string();
+                            self.downloads.add_or_update(id, filename.clone(), path_str, url, bytes as i64, bytes as i64, crate::downloads::DownloadState::Completed);
+                            let _ = self.downloads.save(&self.storage.downloads_path());
+                            let msg = format!("Saved {} ({})", filename, crate::downloads::format_bytes(bytes as i64));
+                            self.show_toast(&msg, ToastKind::Success);
+                            if self.config.windows_notifications {
+                                crate::notify::show_windows_notification(self.hwnd, "Media downloaded", &msg);
+                            }
+                        }
+                        Err(e) => {
+                            self.downloads.add_or_update(id, filename, String::new(), url, 0, 0, crate::downloads::DownloadState::Interrupted);
+                            let _ = self.downloads.save(&self.storage.downloads_path());
+                            self.show_toast(&format!("Media download failed: {e}"), ToastKind::Error);
+                        }
+                    }
+                }
                 AsyncResult::FilterListsUpdated { manual, result } => {
                     self.filter_lists_busy = false;
                     match result {
@@ -3343,6 +3461,12 @@ impl App {
                 WebViewEvent::EnvFailed { message, .. } => self.show_notice(&message),
                 WebViewEvent::NavigationStarting { tab_id, url } => {
                     let act = tab_id == self.tabs.active().id;
+                    let origin_changed = self.tabs.tabs().iter().find(|t| t.id == tab_id)
+                        .map(|t| t.url != url)
+                        .unwrap_or(true);
+                    if origin_changed {
+                        self.tab_media.remove(&tab_id);
+                    }
                     if let Some(t) = self.tabs.by_id_mut(tab_id) { t.is_loading = true; t.url = url; t.blocked_count = 0; }
                     if act { self.start_loading_anim(); need_omni = true; } need_paint = true;
                 }
@@ -3467,6 +3591,12 @@ impl App {
                 }
                 WebViewEvent::NewTabRequested { url, is_private } => self.open_new_tab(&url, is_private),
                 WebViewEvent::AdBlocked { tab_id } => { self.total_blocked_session += 1; if let Some(t) = self.tabs.by_id_mut(tab_id) { t.blocked_count = t.blocked_count.saturating_add(1); } need_paint = true; }
+                WebViewEvent::MediaDetected { tab_id, item } => {
+                    self.record_tab_media(tab_id, item);
+                    if self.panel_open && self.panel_tab == PanelTab::Media && tab_id == self.tabs.active().id {
+                        need_paint = true;
+                    }
+                }
                 WebViewEvent::AudioStateChanged { tab_id, playing, muted } => { if let Some(t) = self.tabs.by_id_mut(tab_id) { t.is_playing_audio = playing; t.is_muted = muted; } need_paint = true; }
                 WebViewEvent::DownloadUpdated { id, filename, path, url, received, total, state } => {
                     let prev_state = self.downloads.items.iter().find(|d| d.id == id).map(|d| d.state);
@@ -3577,6 +3707,17 @@ impl App {
                 });
             }
             ScriptTag::MediaAction => { self.media_status = format!("Updated ({})", json_result.trim_matches('"')); }
+            ScriptTag::MediaScan => {
+                let items = crate::media::parse_dom_media_json(json_result);
+                let mut added = 0usize;
+                for it in items {
+                    if self.record_tab_media(tab_id, it) {
+                        added += 1;
+                    }
+                }
+                let total = self.tab_media.get(&tab_id).map(|v| v.len()).unwrap_or(0);
+                self.media_status = format!("Scan complete: {total} media item(s) ({added} new).");
+            }
             ScriptTag::Autofill => { if json_result == "true" { self.show_notice(tr(self.lang, "toast_autofill_ok")); } }
             ScriptTag::TranslateApply | ScriptTag::TranslateRestore => {}
         }
@@ -3704,6 +3845,45 @@ impl App {
             PanelAction::MediaMute => { let id = self.tabs.active().id; if let Some(m) = self.engine.toggle_mute(id) { if let Some(t) = self.tabs.by_id_mut(id) { t.is_muted = m; } self.media_status = if m { "Tab muted".into() } else { "Tab unmuted".into() }; } }
             PanelAction::MediaPiP => { self.engine.execute_script(self.tabs.active().id, r#"(() => { const v = document.querySelector('video'); if (!v) return 'no video'; if (document.pictureInPictureElement) { document.exitPictureInPicture(); return 'pip off'; } else if (v.requestPictureInPicture) { v.requestPictureInPicture(); return 'pip on'; } return 'unsupported'; })()"#, ScriptTag::MediaAction); }
             PanelAction::MediaSpeed(spd) => { self.engine.execute_script(self.tabs.active().id, &format!(r#"(() => {{ const m = document.querySelector('video,audio'); if (!m) return 'no media'; m.playbackRate = {spd}; return '{spd}x'; }})()"#), ScriptTag::MediaAction); }
+            PanelAction::ScanPageMedia => {
+                let tid = self.tabs.active().id;
+                self.media_status = "Scanning page media...".to_string();
+                self.engine.execute_script(tid, crate::media::SCAN_MEDIA_JS, ScriptTag::MediaScan);
+            }
+            PanelAction::DownloadMedia(i) => {
+                let tid = self.tabs.active().id;
+                if let Some(item) = self.tab_media.get(&tid).and_then(|v| v.get(i)).cloned() {
+                    let dl_id = self.next_media_dl_id;
+                    self.next_media_dl_id += 1;
+                    let dest_dir = self.config.effective_download_dir();
+                    self.downloads.add_or_update(dl_id, item.filename.clone(), String::new(), item.url.clone(), 0, 0, crate::downloads::DownloadState::InProgress);
+                    let _ = self.downloads.save(&self.storage.downloads_path());
+                    self.show_toast(&format!("Downloading {}...", item.filename), ToastKind::Info);
+                    let queue = Arc::clone(&self.async_queue);
+                    let hwnd_raw = self.hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let res = crate::media::download_media_to_dir(&item.url, &item.filename, &dest_dir);
+                        if let Ok(mut q) = queue.lock() {
+                            q.push_back(AsyncResult::MediaDownloaded {
+                                id: dl_id,
+                                filename: item.filename,
+                                url: item.url,
+                                result: res,
+                            });
+                        }
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_ASYNC_RESULT, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                }
+            }
+            PanelAction::CopyMediaUrl(i) => {
+                let tid = self.tabs.active().id;
+                if let Some(item) = self.tab_media.get(&tid).and_then(|v| v.get(i)) {
+                    copy_to_clipboard(self.hwnd, &item.url);
+                    self.show_toast("Media URL copied to clipboard.", ToastKind::Success);
+                }
+            }
             PanelAction::AddNote => { if let Some(txt) = self.prompt(tr(self.lang, "prompt_quick_note"), tr(self.lang, "prompt_enter_note"), "") { self.notes.add(txt); let _ = self.notes.save(&self.storage.notes_path()); } }
             PanelAction::CopyNote(i) => { if let Some(n) = self.notes.items.get(i) { copy_to_clipboard(self.hwnd, &n.text); } }
             PanelAction::RemoveNote(i) => { self.notes.remove(i); let _ = self.notes.save(&self.storage.notes_path()); }
@@ -4293,6 +4473,8 @@ impl App {
                                     filter_lists_status: &self.filter_lists_status,
                                     filter_lists_busy: self.filter_lists_busy,
                                     capturing_shortcut: self.capturing_shortcut.as_deref(),
+                                    active_profile_id: &self.storage.profile_id,
+                                    profiles: &self.profiles.profiles,
                                 };
                                 let (hits, max_s) = paint_settings_page(
                                     buf.hdc(), &canvas, &self.assets, self.layout.content, eff_dpi, &self.theme, self.lang, &self.config,
@@ -4308,11 +4490,12 @@ impl App {
                             }
 
                             if self.panel_open && !self.fullscreen {
+                                let detected_media = self.tab_media.get(&self.tabs.active().id).map(|v| v.as_slice()).unwrap_or(&[]);
                                 let (hits, max_s) = paint_side_panel(
                                     buf.hdc(), &canvas, &self.assets, self.layout.side_panel, eff_dpi, &self.theme, self.lang,
                                     self.panel_tab, self.panel_scroll, self.panel_hover_idx, &self.config, &self.bookmarks, &self.collapsed_bm_folders,
                                     &self.history, &self.downloads, &self.passwords, &self.notes, &self.extensions,
-                                    &self.translate_output, self.translate_busy, self.ext_busy, &self.media_status, self.engine.rule_count(),
+                                    &self.translate_output, self.translate_busy, self.ext_busy, &self.media_status, detected_media, self.engine.rule_count(),
                                 );
                                 *self.panel_hits.borrow_mut() = hits;
                                 self.panel_max_scroll = max_s;
@@ -4391,6 +4574,12 @@ impl App {
                     None => (String::new(), String::new(), false),
                 };
                 let avatar_path = self.storage.account_avatar_path().to_string_lossy().to_string();
+                let profiles_list: Vec<(String, String, usize)> = self
+                    .profiles
+                    .profiles
+                    .iter()
+                    .map(|p| (p.id.clone(), p.name.clone(), p.color_idx))
+                    .collect();
                 let kind = PopupKind::ProfileMenu {
                     name,
                     email,
@@ -4398,6 +4587,8 @@ impl App {
                     sync_enabled: self.config.google_sync_enabled,
                     sync_busy: self.sync_busy,
                     avatar_path,
+                    active_profile_id: self.storage.profile_id.clone(),
+                    profiles: profiles_list,
                 };
                 self.open_popup_at(&r, true, false, kind);
             }

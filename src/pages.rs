@@ -140,6 +140,10 @@ pub enum PageAction {
     LoadExtensionCrx,
     LoadExtensionFolder,
     OpenChromeWebStore,
+    InstallCuratedExtension(String),
+    SwitchProfile(String),
+    CreateProfile,
+    DeleteProfile(String),
     PinExtension(usize),
     ReloadExtension(usize),
     ExtensionOptions(usize),
@@ -164,6 +168,8 @@ pub struct SettingsRuntime<'a> {
     pub filter_lists_status: &'a str,
     pub filter_lists_busy: bool,
     pub capturing_shortcut: Option<&'a str>,
+    pub active_profile_id: &'a str,
+    pub profiles: &'a [crate::profiles::BrowserProfile],
 }
 
 #[derive(Debug, Clone)]
@@ -345,6 +351,46 @@ pub fn paint_extensions_page(
             y += ch + s(12);
         }
     }
+
+    // Curated Extensions Catalog (2-column grid)
+    y += s(16);
+    draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "ext_catalog_title"), RECT { left, top: y, right, bottom: y + s(26) }, theme.text_primary);
+    y += s(24);
+    draw_text_ellipsis(hdc, assets.font_badge, tr(lang, "ext_catalog_desc"), RECT { left, top: y, right, bottom: y + s(20) }, theme.text_muted);
+    y += s(28);
+
+    let gap = s(12);
+    let col_w = (cw - gap) / 2;
+    let cat_h = s(92);
+    for (idx, item) in crate::extensions::CURATED_EXTENSIONS.iter().enumerate() {
+        let col = (idx % 2) as i32;
+        let row = (idx / 2) as i32;
+        let cx = left + col * (col_w + gap);
+        let cy = y + row * (cat_h + gap);
+        let installed = extensions.items.iter().any(|e| e.id == item.id);
+
+        canvas.fill_round_rect(cx as f32, cy as f32, col_w as f32, cat_h as f32, sf(12), theme.card_bg, 255);
+        canvas.stroke_round_rect(cx as f32 + 0.5, cy as f32 + 0.5, col_w as f32 - 1.0, cat_h as f32 - 1.0, sf(12), 1.0, theme.border, 220);
+
+        draw_text_ellipsis(hdc, assets.font_ui_bold, item.name, RECT { left: cx + s(14), top: cy + s(12), right: cx + col_w - s(98), bottom: cy + s(34) }, theme.text_primary);
+        let cat_rc = RECT { left: cx + s(14), top: cy + s(36), right: cx + s(96), bottom: cy + s(53) };
+        canvas.fill_round_rect(cat_rc.left as f32, cat_rc.top as f32, rect_w(&cat_rc), rect_h(&cat_rc), sf(5), theme.accent, 36);
+        draw_text_centered(hdc, assets.font_badge, item.category, cat_rc, theme.accent);
+        draw_text_ellipsis(hdc, assets.font_badge, item.description, RECT { left: cx + s(14), top: cy + s(58), right: cx + col_w - s(14), bottom: cy + s(78) }, theme.text_muted);
+
+        let btn_rc = RECT { left: cx + col_w - s(90), top: cy + s(14), right: cx + col_w - s(14), bottom: cy + s(40) };
+        if installed {
+            canvas.fill_round_rect(btn_rc.left as f32, btn_rc.top as f32, rect_w(&btn_rc), rect_h(&btn_rc), sf(7), theme.tab_hover_bg, 200);
+            draw_text_centered(hdc, assets.font_badge, tr(lang, "ext_installed_badge"), btn_rc, theme.text_muted);
+        } else {
+            let hov = hover_idx == Some(hits.len());
+            canvas.fill_round_rect(btn_rc.left as f32, btn_rc.top as f32, rect_w(&btn_rc), rect_h(&btn_rc), sf(7), theme.accent, if hov { 255 } else { 220 });
+            draw_text_centered(hdc, assets.font_badge, tr(lang, "ext_install_btn"), btn_rc, Rgb::new(0xFF, 0xFF, 0xFF));
+            push_hit(&mut hits, btn_rc, PageAction::InstallCuratedExtension(item.id.to_string()));
+        }
+    }
+    let catalog_rows = (crate::extensions::CURATED_EXTENSIONS.len() + 1) / 2;
+    y += catalog_rows as i32 * (cat_h + gap);
 
     unsafe { let _ = RestoreDC(hdc, saved); }
     let total_h = (y + scroll_y) - content.top + s(24);
@@ -1161,6 +1207,39 @@ pub fn paint_settings_page(
 
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "sync_devices_opt"), tr(lang, "sync_devices_desc"), config.google_sync_enabled, PageAction::ToggleGoogleSync);
             y += s(70);
+
+            // Profiles Section (Multi-Profile Switcher)
+            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "profiles_heading"), RECT { left, top: y + s(4), right: right - s(130), bottom: y + s(30) }, theme.text_primary);
+            draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(120), top: y, right, bottom: y + s(30) }, tr(lang, "new_profile_btn"), PageAction::CreateProfile);
+            y += s(40);
+            for prof in runtime.profiles {
+                let row_h = s(50);
+                let is_active = prof.id == runtime.active_profile_id;
+                canvas.fill_round_rect(left as f32, y as f32, max_w as f32, row_h as f32, sf(10), theme.card_bg, 255);
+                canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, max_w as f32 - 1.0, row_h as f32 - 1.0, sf(10), 1.0, if is_active { theme.accent } else { theme.border }, 220);
+                let badge_col = crate::tab::GROUP_COLORS[prof.color_idx % crate::tab::GROUP_COLORS.len()];
+                let bcx = (left + s(24)) as f32;
+                let bcy = (y + row_h / 2) as f32;
+                canvas.fill_circle(bcx, bcy, sf(13), badge_col, 235);
+                let init = prof.name.chars().find(|c| c.is_alphanumeric()).unwrap_or('P').to_ascii_uppercase().to_string();
+                draw_text_centered(hdc, assets.font_ui_bold, &init, RECT { left: (bcx - sf(13)) as i32, top: (bcy - sf(13)) as i32, right: (bcx + sf(13)) as i32, bottom: (bcy + sf(13)) as i32 }, Rgb::new(0xFF, 0xFF, 0xFF));
+                draw_text_ellipsis(hdc, assets.font_ui_bold, &prof.name, RECT { left: left + s(48), top: y + s(8), right: right - s(170), bottom: y + s(28) }, theme.text_primary);
+                draw_text_ellipsis(hdc, assets.font_badge, &prof.id, RECT { left: left + s(48), top: y + s(26), right: right - s(170), bottom: y + s(44) }, theme.text_muted);
+                if is_active {
+                    let act_rc = RECT { left: right - s(86), top: y + s(13), right: right - s(12), bottom: y + s(37) };
+                    canvas.fill_round_rect(act_rc.left as f32, act_rc.top as f32, rect_w(&act_rc), rect_h(&act_rc), sf(7), theme.accent, 42);
+                    draw_text_centered(hdc, assets.font_badge, tr(lang, "active_badge"), act_rc, theme.accent);
+                } else {
+                    if prof.id != crate::profiles::DEFAULT_PROFILE_ID {
+                        draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(164), top: y + s(11), right: right - s(88), bottom: y + s(39) }, tr(lang, "open_profile_btn"), PageAction::SwitchProfile(prof.id.clone()));
+                        draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(82), top: y + s(11), right: right - s(10), bottom: y + s(39) }, tr(lang, "delete"), PageAction::DeleteProfile(prof.id.clone()));
+                    } else {
+                        draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(92), top: y + s(11), right: right - s(12), bottom: y + s(39) }, tr(lang, "open_profile_btn"), PageAction::SwitchProfile(prof.id.clone()));
+                    }
+                }
+                y += row_h + s(8);
+            }
+            y += s(14);
 
             draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "data_heading"), RECT { left, top: y, right, bottom: y + s(26) }, theme.text_primary);
             y += s(32);

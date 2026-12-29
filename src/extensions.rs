@@ -765,6 +765,64 @@ pub fn read_extension_manifest(dir: &Path, fallback_id: &str) -> (String, String
     (meta.name, meta.version, meta.description)
 }
 
+pub struct CuratedExtension {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub description: &'static str,
+}
+
+pub const CURATED_EXTENSIONS: &[CuratedExtension] = &[
+    CuratedExtension {
+        id: "ddkjiahejlhfcafbddmgiahcphecmpfh",
+        name: "uBlock Origin Lite",
+        category: "Privacy",
+        description: "Fast MV3 content blocker for ads, trackers, and annoyances.",
+    },
+    CuratedExtension {
+        id: "nngceckbapebfimnlniiiahkandclblb",
+        name: "Bitwarden",
+        category: "Security",
+        description: "Open-source encrypted password manager and autofill vault.",
+    },
+    CuratedExtension {
+        id: "eimadpbcbfnmbkopoojfekhnkhdbieeh",
+        name: "Dark Reader",
+        category: "Appearance",
+        description: "Automatic dark mode for every website with contrast controls.",
+    },
+    CuratedExtension {
+        id: "mnjggcdmjocbbbhaepdhchncahnbgone",
+        name: "SponsorBlock",
+        category: "Video",
+        description: "Skip sponsored segments, intros, and outros on YouTube.",
+    },
+    CuratedExtension {
+        id: "gebbhagfogifgggkldgodflihgfeippi",
+        name: "Return YouTube Dislike",
+        category: "Video",
+        description: "Restore dislike counts on YouTube video pages.",
+    },
+    CuratedExtension {
+        id: "pkehgijcmpdhfbdbbnkijodmdjhbjlgp",
+        name: "Privacy Badger",
+        category: "Privacy",
+        description: "Automatically blocks invisible third-party trackers.",
+    },
+    CuratedExtension {
+        id: "ldpochfccmkkmhdbclfhpagapcfdljkj",
+        name: "Decentraleyes",
+        category: "Privacy",
+        description: "Serves common CDN libraries locally to limit tracking.",
+    },
+    CuratedExtension {
+        id: "lckanjgmijmafbedllaakclkaicjfmnk",
+        name: "ClearURLs",
+        category: "Privacy",
+        description: "Removes tracking parameters from links automatically.",
+    },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,5 +970,16 @@ mod tests {
         assert!(!store.items[0].pinned);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn curated_extensions_have_valid_cws_ids() {
+        assert_eq!(CURATED_EXTENSIONS.len(), 8);
+        for item in CURATED_EXTENSIONS {
+            assert!(is_valid_ext_id(item.id), "invalid CWS ID: {}", item.id);
+            assert!(!item.name.is_empty());
+            assert!(!item.category.is_empty());
+            assert!(!item.description.is_empty());
+        }
     }
 }

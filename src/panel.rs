@@ -68,6 +68,9 @@ pub enum PanelAction {
     MediaMute,
     MediaPiP,
     MediaSpeed(String),
+    ScanPageMedia,
+    DownloadMedia(usize),
+    CopyMediaUrl(usize),
     AddNote,
     CopyNote(usize),
     RemoveNote(usize),
@@ -133,6 +136,7 @@ pub fn paint_side_panel(
     translate_busy: bool,
     ext_busy: bool,
     media_status: &str,
+    detected_media: &[crate::media::DetectedMedia],
     rule_count: usize,
 ) -> (Vec<PanelHit>, i32) {
     let s = |v: i32| (v * dpi as i32 + 48) / 96;
@@ -535,7 +539,30 @@ pub fn paint_side_panel(
                 let bx = left + i as i32 * (sw + gap);
                 draw_pill(canvas, hdc, &mut hits, RECT { left: bx, top: y, right: bx + sw, bottom: y + s(28) }, &format!("{sp}x"), false, PanelAction::MediaSpeed((*sp).to_string()));
             }
+            y += s(44);
+            section_label(hdc, &tr(lang, "media_detected_title").to_ascii_uppercase(), y);
+            y += s(20);
+            draw_pill(canvas, hdc, &mut hits, RECT { left, top: y, right, bottom: y + s(30) }, tr(lang, "media_scan_btn"), false, PanelAction::ScanPageMedia);
             y += s(38);
+            if detected_media.is_empty() {
+                draw_text_ellipsis(hdc, assets.font_ui_sm, tr(lang, "media_none_detected"), RECT { left, top: y, right, bottom: y + s(24) }, theme.text_muted);
+                y += s(28);
+            } else {
+                for (i, item) in detected_media.iter().enumerate() {
+                    let ch = s(74);
+                    canvas.fill_round_rect(left as f32, y as f32, body_w as f32, ch as f32, sf(9), theme.card_bg, 255);
+                    canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, body_w as f32 - 1.0, ch as f32 - 1.0, sf(9), 1.0, theme.border, 210);
+                    let badge_rc = RECT { left: left + s(10), top: y + s(9), right: left + s(58), bottom: y + s(26) };
+                    canvas.fill_round_rect(badge_rc.left as f32, badge_rc.top as f32, (badge_rc.right - badge_rc.left) as f32, (badge_rc.bottom - badge_rc.top) as f32, sf(5), theme.accent, 42);
+                    draw_text_centered(hdc, assets.font_badge, &item.kind, badge_rc, theme.accent);
+                    draw_text_ellipsis(hdc, assets.font_ui_bold, &item.filename, RECT { left: left + s(64), top: y + s(7), right: right - s(10), bottom: y + s(27) }, theme.text_primary);
+                    draw_text_ellipsis(hdc, assets.font_badge, &item.url, RECT { left: left + s(10), top: y + s(28), right: right - s(10), bottom: y + s(43) }, theme.text_muted);
+                    let b_half = (body_w - s(26)) / 2;
+                    draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: y + s(45), right: left + s(10) + b_half, bottom: y + s(67) }, tr(lang, "media_download_btn"), true, PanelAction::DownloadMedia(i));
+                    draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(16) + b_half, top: y + s(45), right: right - s(10), bottom: y + s(67) }, tr(lang, "media_copy_url"), false, PanelAction::CopyMediaUrl(i));
+                    y += ch + s(8);
+                }
+            }
         }
         PanelTab::Notes => {
             draw_pill(canvas, hdc, &mut hits, RECT { left, top: y, right, bottom: y + s(32) }, tr(lang, "add_new"), true, PanelAction::AddNote);

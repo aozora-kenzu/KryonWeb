@@ -141,6 +141,8 @@ pub fn doh_template_for_config(cfg: &AppConfig) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct Storage {
     pub root: PathBuf,
+    pub base_root: PathBuf,
+    pub profile_id: String,
     #[allow(dead_code)]
     pub portable: bool,
 }
@@ -153,17 +155,34 @@ fn normalize_dir_for_cmp(p: &Path) -> String {
 
 impl Storage {
     pub fn detect() -> Self {
-        if let Ok(exe_path) = std::env::current_exe() {
+        let mut storage = if let Ok(exe_path) = std::env::current_exe() {
             if let Some(exe_dir) = exe_path.parent() {
                 let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-                return Self::detect_for(exe_dir, local_app.as_deref());
+                Self::detect_for(exe_dir, local_app.as_deref())
+            } else {
+                let root = PathBuf::from(".").join("data");
+                Self {
+                    base_root: root.clone(),
+                    root,
+                    profile_id: crate::profiles::DEFAULT_PROFILE_ID.to_string(),
+                    portable: true,
+                }
             }
-        }
+        } else {
+            let root = PathBuf::from(".").join("data");
+            Self {
+                base_root: root.clone(),
+                root,
+                profile_id: crate::profiles::DEFAULT_PROFILE_ID.to_string(),
+                portable: true,
+            }
+        };
 
-        Self {
-            root: PathBuf::from(".").join("data"),
-            portable: true,
+        if let Some(pid) = crate::profiles::parse_profile_arg() {
+            storage.root = storage.base_root.join("profiles").join(&pid);
+            storage.profile_id = pid;
         }
+        storage
     }
 
     pub fn detect_for(exe_dir: &Path, local_appdata: Option<&Path>) -> Self {
@@ -171,16 +190,22 @@ impl Storage {
             if let Some(base) = local_appdata {
                 let expected_install_dir = base.join("KryonWeb");
                 if normalize_dir_for_cmp(exe_dir) == normalize_dir_for_cmp(&expected_install_dir) {
+                    let root = expected_install_dir.join("data");
                     return Self {
-                        root: expected_install_dir.join("data"),
+                        base_root: root.clone(),
+                        root,
+                        profile_id: crate::profiles::DEFAULT_PROFILE_ID.to_string(),
                         portable: false,
                     };
                 }
             }
         }
         // Portable by default: simpan seluruh data di folder `data/` di sebelah .exe
+        let root = exe_dir.join("data");
         Self {
-            root: exe_dir.join("data"),
+            base_root: root.clone(),
+            root,
+            profile_id: crate::profiles::DEFAULT_PROFILE_ID.to_string(),
             portable: true,
         }
     }
@@ -205,6 +230,8 @@ impl Storage {
     pub fn updates_dir(&self) -> PathBuf { self.root.join("updates") }
     pub fn extensions_dir(&self) -> PathBuf { self.root.join("extensions") }
     pub fn extensions_manifest_path(&self) -> PathBuf { self.root.join("extensions.json") }
+    #[allow(dead_code)]
+    pub fn profiles_path(&self) -> PathBuf { self.base_root.join("profiles.json") }
     pub fn favicons_dir(&self) -> PathBuf { self.root.join("favicons") }
     pub fn custom_filters_path(&self) -> PathBuf { self.root.join("filters.txt") }
     pub fn shield_dir(&self) -> PathBuf { self.root.join("shield") }

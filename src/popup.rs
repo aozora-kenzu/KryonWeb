@@ -111,6 +111,8 @@ pub enum PopupKind {
         sync_enabled: bool,
         sync_busy: bool,
         avatar_path: String,
+        active_profile_id: String,
+        profiles: Vec<(String, String, usize)>,
     },
     EditContext {
         is_start_search: bool,
@@ -215,6 +217,8 @@ pub enum PopupAction {
     ProfileSignOut,
     ProfileSyncNow,
     ProfileToggleSync,
+    SwitchProfile(String),
+    CreateProfile,
     OpenAccountSettings,
     DouseOtherTabs,
     OpenPerformanceSettings,
@@ -354,7 +358,10 @@ pub fn show_popup(
             (s(220), s(204 + extra))
         }
         PopupKind::GroupContext { .. } => (s(236), s(200)),
-        PopupKind::ProfileMenu { signed_in, .. } => (s(272), s(if signed_in { 324 } else { 256 })),
+        PopupKind::ProfileMenu { signed_in, ref profiles, .. } => {
+            let prof_rows = profiles.len().min(6) as i32;
+            (s(272), s((if signed_in { 324 } else { 256 }) + 34 + prof_rows * 30 + 34))
+        }
         PopupKind::EditContext { .. } => (s(244), s(242)),
         PopupKind::WebContext {
             ref link_url,
@@ -1112,7 +1119,7 @@ fn paint_popup(state: &mut PopupState) {
                                 y += s(33);
                             }
                         }
-                        PopupKind::ProfileMenu { name, email, signed_in, sync_enabled, sync_busy, .. } => {
+                        PopupKind::ProfileMenu { name, email, signed_in, sync_enabled, sync_busy, active_profile_id, profiles, .. } => {
                             // Top profile header with circular avatar
                             let hdr_h = s(62);
                             let asz = sf(40);
@@ -1148,6 +1155,31 @@ fn paint_popup(state: &mut PopupState) {
                             sep(y);
                             y += s(6);
 
+                            let draw_profiles_section = |state: &mut PopupState, yy: &mut i32| {
+                                sep(*yy); *yy += s(8);
+                                draw_text_ellipsis(buf.hdc(), state.assets.font_badge, &tr(lang, "profiles_heading").to_ascii_uppercase(), RECT { left: pad + s(10), top: *yy, right: w - pad - s(10), bottom: *yy + s(18) }, th.text_muted);
+                                *yy += s(22);
+                                for (pid, pname, cidx) in profiles.iter().take(6) {
+                                    let rc = RECT { left: pad, top: *yy, right: w - pad, bottom: *yy + s(28) };
+                                    let idx = state.hits.len();
+                                    let hov = state.hover_idx == Some(idx);
+                                    let is_act = pid == active_profile_id;
+                                    if hov || is_act {
+                                        canvas.fill_round_rect(rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, sf(7), if hov { th.tab_hover_bg } else { th.card_bg }, 235);
+                                    }
+                                    let dot_col = crate::tab::GROUP_COLORS[cidx % crate::tab::GROUP_COLORS.len()];
+                                    canvas.fill_circle((rc.left + s(16)) as f32, (rc.top + rc.bottom) as f32 * 0.5, sf(5), dot_col, 255);
+                                    draw_text_ellipsis(buf.hdc(), if is_act { state.assets.font_ui_bold } else { state.assets.font_ui_sm }, pname, RECT { left: rc.left + s(30), top: rc.top, right: rc.right - s(26), bottom: rc.bottom }, th.text_primary);
+                                    if is_act {
+                                        canvas.icon_check((rc.right - s(14)) as f32, (rc.top + rc.bottom) as f32 * 0.5, sf(11), stroke, th.accent, 255);
+                                    }
+                                    state.hits.push(HitItem { rect: rc, action: PopupAction::SwitchProfile(pid.clone()) });
+                                    *yy += s(30);
+                                }
+                                add_row(state, *yy, s(30), tr(lang, "new_profile_btn"), None, false, 5, PopupAction::CreateProfile);
+                                *yy += s(32);
+                            };
+
                             if *signed_in {
                                 let sync_lbl = if *sync_busy { tr(lang, "syncing_btn") } else { tr(lang, "sync_now") };
                                 add_row(state, y, s(30), sync_lbl, None, false, 15, PopupAction::ProfileSyncNow); y += s(32);
@@ -1157,6 +1189,7 @@ fn paint_popup(state: &mut PopupState) {
                                 add_row(state, y, s(30), tr(lang, "passwords"), None, false, 14, PopupAction::OpenPasswordsPanel); y += s(31);
                                 add_row(state, y, s(30), tr(lang, "bookmarks"), None, false, 4, PopupAction::OpenBookmarksPanel); y += s(31);
                                 add_row(state, y, s(30), tr(lang, "sc_new_ember"), None, false, 7, PopupAction::NewEmberTab); y += s(34);
+                                draw_profiles_section(state, &mut y);
                                 sep(y); y += s(6);
                                 add_row(state, y, s(30), tr(lang, "sign_out"), None, false, 17, PopupAction::ProfileSignOut);
                             } else {
@@ -1189,7 +1222,8 @@ fn paint_popup(state: &mut PopupState) {
                                 add_row(state, y, s(30), tr(lang, "sec_account_data"), None, false, 2, PopupAction::OpenAccountSettings); y += s(31);
                                 add_row(state, y, s(30), tr(lang, "passwords"), None, false, 14, PopupAction::OpenPasswordsPanel); y += s(31);
                                 add_row(state, y, s(30), tr(lang, "bookmarks"), None, false, 4, PopupAction::OpenBookmarksPanel); y += s(31);
-                                add_row(state, y, s(30), tr(lang, "sc_new_ember"), None, false, 7, PopupAction::NewEmberTab);
+                                add_row(state, y, s(30), tr(lang, "sc_new_ember"), None, false, 7, PopupAction::NewEmberTab); y += s(32);
+                                draw_profiles_section(state, &mut y);
                             }
                         }
                         PopupKind::TabContext { index, is_pinned, is_muted, .. } => {
