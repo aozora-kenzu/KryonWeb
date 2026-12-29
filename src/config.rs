@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -204,7 +205,10 @@ impl Storage {
     pub fn updates_dir(&self) -> PathBuf { self.root.join("updates") }
     pub fn extensions_dir(&self) -> PathBuf { self.root.join("extensions") }
     pub fn extensions_manifest_path(&self) -> PathBuf { self.root.join("extensions.json") }
+    pub fn favicons_dir(&self) -> PathBuf { self.root.join("favicons") }
     pub fn custom_filters_path(&self) -> PathBuf { self.root.join("filters.txt") }
+    pub fn shield_dir(&self) -> PathBuf { self.root.join("shield") }
+    pub fn shield_raw_dir(&self) -> PathBuf { self.root.join("shield").join("raw") }
     pub fn webview_default_dir(&self) -> PathBuf { self.root.join("webview2").join("default") }
     pub fn webview_private_dir(&self) -> PathBuf {
         self.root
@@ -355,6 +359,8 @@ pub struct AppConfig {
     pub home_page: String,
     pub adblock_enabled: bool,
     pub cosmetic_adblock: bool,
+    pub easylist_enabled: bool,
+    pub easyprivacy_enabled: bool,
     pub doh_provider: String,
     pub custom_doh_url: String,
     pub vertical_tabs: bool,
@@ -401,6 +407,7 @@ pub struct AppConfig {
     pub google_sync_enabled: bool,
     pub google_client_id: String,
     pub auto_check_updates: bool,
+    pub custom_shortcuts: HashMap<String, crate::shortcuts::KeyBinding>,
     #[serde(default, alias = "welcome_tour_shown")]
     pub welcomed: bool,
     pub window_width: i32,
@@ -417,6 +424,8 @@ impl Default for AppConfig {
             home_page: INTERNAL_NEWTAB.to_string(),
             adblock_enabled: true,
             cosmetic_adblock: true,
+            easylist_enabled: true,
+            easyprivacy_enabled: true,
             doh_provider: "off".to_string(),
             custom_doh_url: String::new(),
             vertical_tabs: false,
@@ -462,6 +471,7 @@ impl Default for AppConfig {
             google_sync_enabled: false,
             google_client_id: String::new(),
             auto_check_updates: true,
+            custom_shortcuts: HashMap::new(),
             welcomed: false,
             window_width: 1280,
             window_height: 820,

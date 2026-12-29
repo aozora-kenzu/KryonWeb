@@ -42,7 +42,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::STREAM_SEEK_SET;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::Shell::SHCreateMemStream;
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, PostMessageW, WM_APP};
 
 pub const WM_APP_WEBVIEW_EVENT: u32 = WM_APP + 1;
 
@@ -284,6 +284,7 @@ pub struct WebViewManager {
     darken_websites: bool,
     hardware_acceleration: bool,
     motion_prefs: Rc<RefCell<(bool, bool)>>,
+    shortcut_map: Rc<RefCell<crate::shortcuts::ShortcutMap>>,
     download_folder: String,
     doh_provider: String,
     custom_doh_url: String,
@@ -292,6 +293,8 @@ pub struct WebViewManager {
     startup_extensions: Vec<String>,
     extensions_loaded: Rc<RefCell<bool>>,
     loaded_extensions: Rc<RefCell<HashMap<String, ICoreWebView2BrowserExtension>>>,
+    shield_loaded: Rc<RefCell<bool>>,
+    shield_extension: Rc<RefCell<Option<ICoreWebView2BrowserExtension>>>,
     events: Rc<RefCell<VecDeque<WebViewEvent>>>,
     env_normal: Rc<RefCell<Option<ICoreWebView2Environment>>>,
     env_private: Rc<RefCell<Option<ICoreWebView2Environment>>>,
@@ -314,7 +317,7 @@ pub struct WebViewManager {
 impl WebViewManager {
     pub fn new(hwnd: HWND, storage: Storage, cfg: EngineConfig) -> Self {
         let mut blocker = Blocker::new(cfg.adblock_enabled);
-        blocker.load_custom_rules_from_file(&storage.custom_filters_path());
+        blocker.reload_from_shield(&storage.shield_dir(), &storage.custom_filters_path());
         Self {
             hwnd,
             storage,
@@ -323,6 +326,7 @@ impl WebViewManager {
             darken_websites: cfg.darken_websites,
             hardware_acceleration: cfg.hardware_acceleration,
             motion_prefs: Rc::new(RefCell::new((cfg.force_smooth_animations, cfg.reduced_motion))),
+            shortcut_map: Rc::new(RefCell::new(crate::shortcuts::ShortcutMap::default())),
             download_folder: cfg.download_folder,
             doh_provider: cfg.doh_provider,
             custom_doh_url: cfg.custom_doh_url,
@@ -331,6 +335,8 @@ impl WebViewManager {
             startup_extensions: cfg.extension_paths,
             extensions_loaded: Rc::new(RefCell::new(false)),
             loaded_extensions: Rc::new(RefCell::new(HashMap::new())),
+            shield_loaded: Rc::new(RefCell::new(false)),
+            shield_extension: Rc::new(RefCell::new(None)),
             events: Rc::new(RefCell::new(VecDeque::new())),
             env_normal: Rc::new(RefCell::new(None)),
             env_private: Rc::new(RefCell::new(None)),
@@ -362,6 +368,43 @@ impl WebViewManager {
 
     pub fn set_adblock_enabled(&self, enabled: bool) {
         self.blocker.borrow_mut().enabled = enabled;
+        if let Some(ext) = self.shield_extension.borrow().clone() {
+            let cb = BrowserExtensionEnableCompletedHandler::create(Box::new(|_hr| Ok(())));
+            unsafe {
+                let _ = ext.Enable(enabled, &cb);
+            }
+        }
+    }
+
+    pub fn reload_shield_rules_and_extension(&mut self) {
+        let shield_dir = self.storage.shield_dir();
+        let custom_path = self.storage.custom_filters_path();
+        self.blocker.borrow_mut().reload_from_shield(&shield_dir, &custom_path);
+        let enabled = self.blocker.borrow().enabled;
+        let webview_opt = self
+            .controllers
+            .borrow()
+            .values()
+            .find(|c| !c.is_private)
+            .map(|c| c.webview.clone());
+        let Some(webview) = webview_opt else {
+            *self.shield_loaded.borrow_mut() = false;
+            return;
+        };
+        let slot = Rc::clone(&self.shield_extension);
+        let old_ext = slot.borrow_mut().take();
+        *self.shield_loaded.borrow_mut() = true;
+        if let Some(ext) = old_ext {
+            let cb = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_hr| {
+                load_shield_extension_on_webview(&webview, &shield_dir, enabled, &slot);
+                Ok(())
+            }));
+            unsafe {
+                let _ = ext.Remove(&cb);
+            }
+        } else {
+            load_shield_extension_on_webview(&webview, &shield_dir, enabled, &slot);
+        }
     }
 
     pub fn set_darken_websites(&mut self, enabled: bool) {
@@ -374,6 +417,10 @@ impl WebViewManager {
         for tc in map.values() {
             apply_motion_cdp(&tc.webview, force_smooth, reduced_motion);
         }
+    }
+
+    pub fn set_shortcuts(&self, map: crate::shortcuts::ShortcutMap) {
+        *self.shortcut_map.borrow_mut() = map;
     }
 
     pub fn set_download_folder(&mut self, folder: String) {
@@ -642,6 +689,73 @@ impl WebViewManager {
                     .controller
                     .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
+        }
+    }
+
+    /// Inserts text directly into the focused editable field inside WebView2 via CDP
+    /// (works reliably for right-click Paste even when `document.execCommand('paste')` is blocked).
+    pub fn paste_text_cdp(&self, tab_id: u64, text: &str) {
+        self.focus(tab_id);
+        let Some(webview) = self.controllers.borrow().get(&tab_id).map(|tc| tc.webview.clone()) else {
+            return;
+        };
+        let params = HSTRING::from(serde_json::json!({ "text": text }).to_string());
+        let cb = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_hr, _res| Ok(())));
+        unsafe {
+            let _ = webview.CallDevToolsProtocolMethod(w!("Input.insertText"), &params, &cb);
+        }
+    }
+
+    /// Dispatches a trusted Chromium editing command (`paste`, `copy`, `cut`, `selectAll`)
+    /// through CDP `Input.dispatchKeyEvent` so right-click menu editing actions work cleanly.
+    pub fn dispatch_edit_command_cdp(&self, tab_id: u64, cmd: &str) {
+        let (vk, code, key) = match cmd {
+            "paste" => (86, "KeyV", "v"),
+            "copy" => (67, "KeyC", "c"),
+            "cut" => (88, "KeyX", "x"),
+            "selectAll" => (65, "KeyA", "a"),
+            _ => return,
+        };
+        self.focus(tab_id);
+        let Some(webview) = self.controllers.borrow().get(&tab_id).map(|tc| tc.webview.clone()) else {
+            return;
+        };
+        let down_json = serde_json::json!({
+            "type": "rawKeyDown",
+            "modifiers": 2,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+            "code": code,
+            "key": key,
+            "commands": [cmd]
+        })
+        .to_string();
+        let up_json = serde_json::json!({
+            "type": "keyUp",
+            "modifiers": 2,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+            "code": code,
+            "key": key
+        })
+        .to_string();
+        let down_h = HSTRING::from(down_json);
+        let up_h = HSTRING::from(up_json);
+        let wv_for_up = webview.clone();
+        let cb_down = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_hr, _res| {
+            let cb_up =
+                CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_hr, _res| Ok(())));
+            unsafe {
+                let _ = wv_for_up.CallDevToolsProtocolMethod(
+                    w!("Input.dispatchKeyEvent"),
+                    &up_h,
+                    &cb_up,
+                );
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = webview.CallDevToolsProtocolMethod(w!("Input.dispatchKeyEvent"), &down_h, &cb_down);
         }
     }
 
@@ -950,6 +1064,10 @@ impl WebViewManager {
         let extensions_enabled = self.extensions_enabled;
         let extensions_loaded = Rc::clone(&self.extensions_loaded);
         let loaded_extensions = Rc::clone(&self.loaded_extensions);
+        let shield_loaded = Rc::clone(&self.shield_loaded);
+        let shield_extension = Rc::clone(&self.shield_extension);
+        let shield_dir = self.storage.shield_dir();
+        let shield_blocker = Rc::clone(&self.blocker);
         let startup_exts = self.startup_extensions.clone();
         let initial_url = url.to_string();
 
@@ -984,7 +1102,16 @@ impl WebViewManager {
                 let (fs, rm) = *motion_prefs.borrow();
                 apply_motion_cdp(&webview, fs, rm);
 
-                // Pastikan ekstensi aktif walau belum ada tab web yang dibuka
+                // Pastikan ekstensi & KryonWeb Shield aktif walau belum ada tab web yang dibuka
+                if !*shield_loaded.borrow() {
+                    *shield_loaded.borrow_mut() = true;
+                    load_shield_extension_on_webview(
+                        &webview,
+                        &shield_dir,
+                        shield_blocker.borrow().enabled,
+                        &shield_extension,
+                    );
+                }
                 if extensions_enabled && !*extensions_loaded.borrow() {
                     *extensions_loaded.borrow_mut() = true;
                     for ext_path in &startup_exts {
@@ -1141,7 +1268,9 @@ impl WebViewManager {
         let opts = CoreWebView2EnvironmentOptions::default();
         unsafe {
             opts.set_enable_tracking_prevention(true);
-            opts.set_are_browser_extensions_enabled(self.extensions_enabled && !is_private);
+            opts.set_are_browser_extensions_enabled(
+                (self.extensions_enabled || self.blocker.borrow().enabled) && !is_private,
+            );
             if !self.language.is_empty() {
                 let locale = crate::i18n::Lang::from_code(&self.language).webview_locale();
                 opts.set_language(locale.to_string());
@@ -1250,10 +1379,14 @@ impl WebViewManager {
         let cosmetic_enabled = self.cosmetic_enabled;
         let darken_websites = self.darken_websites;
         let motion_prefs = Rc::clone(&self.motion_prefs);
+        let shortcut_map = Rc::clone(&self.shortcut_map);
         let dl_folder = self.download_folder.clone();
         let extensions_enabled = self.extensions_enabled;
         let extensions_loaded = Rc::clone(&self.extensions_loaded);
         let loaded_extensions = Rc::clone(&self.loaded_extensions);
+        let shield_loaded = Rc::clone(&self.shield_loaded);
+        let shield_extension = Rc::clone(&self.shield_extension);
+        let shield_dir = self.storage.shield_dir();
         let startup_exts = self.startup_extensions.clone();
         let webapp_scope_url = self.webapp_scope_url.clone();
 
@@ -1306,6 +1439,9 @@ impl WebViewManager {
                     };
                     let _ = controller.SetBounds(apply_bounds);
                     let _ = controller.SetIsVisible(should_be_visible);
+                    if should_be_visible && GetForegroundWindow() == hwnd {
+                        let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    }
                 }
 
                 // Inject clean-room cosmetic & video ad shield script
@@ -1340,6 +1476,17 @@ impl WebViewManager {
                     unsafe { let _ = webview.AddScriptToExecuteOnDocumentCreated(&js_w, &noop); }
                 }
 
+                // Load internal KryonWeb Shield MV3 DNR extension once for normal profile
+                if !is_private && !*shield_loaded.borrow() {
+                    *shield_loaded.borrow_mut() = true;
+                    load_shield_extension_on_webview(
+                        &webview,
+                        &shield_dir,
+                        blocker.borrow().enabled,
+                        &shield_extension,
+                    );
+                }
+
                 // Load enabled browser extensions once for normal profile
                 if !is_private && extensions_enabled && !*extensions_loaded.borrow() {
                     *extensions_loaded.borrow_mut() = true;
@@ -1363,6 +1510,7 @@ impl WebViewManager {
                     &next_download_id,
                     &dl_folder,
                     &motion_prefs,
+                    &shortcut_map,
                     webapp_scope_url.clone(),
                     &events,
                 );
@@ -1412,6 +1560,44 @@ impl WebViewManager {
                     message: format!("Failed to launch WebView2 controller: {err}"),
                 },
             );
+        }
+    }
+}
+
+fn load_shield_extension_on_webview(
+    webview: &ICoreWebView2,
+    shield_dir: &Path,
+    enabled: bool,
+    shield_slot: &Rc<RefCell<Option<ICoreWebView2BrowserExtension>>>,
+) {
+    if !shield_dir.join("manifest.json").is_file() {
+        return;
+    }
+    if let Ok(wv13) = webview.cast::<ICoreWebView2_13>() {
+        unsafe {
+            if let Ok(profile) = wv13.Profile() {
+                if let Ok(p7) = profile.cast::<ICoreWebView2Profile7>() {
+                    let folder = HSTRING::from(shield_dir.as_os_str());
+                    let slot = Rc::clone(shield_slot);
+                    let cb = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
+                        move |hr, ext_opt| {
+                            if hr.is_ok() {
+                                if let Some(ext) = ext_opt {
+                                    if !enabled {
+                                        let en_cb = BrowserExtensionEnableCompletedHandler::create(
+                                            Box::new(|_hr| Ok(())),
+                                        );
+                                        let _ = ext.Enable(false, &en_cb);
+                                    }
+                                    *slot.borrow_mut() = Some(ext);
+                                }
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let _ = p7.AddBrowserExtension(&folder, &cb);
+                }
+            }
         }
     }
 }
@@ -1490,6 +1676,7 @@ fn attach_handlers(
     next_download_id: &Rc<RefCell<u64>>,
     download_folder: &str,
     motion_prefs: &Rc<RefCell<(bool, bool)>>,
+    shortcut_map: &Rc<RefCell<crate::shortcuts::ShortcutMap>>,
     webapp_scope_url: Option<String>,
     events: &Rc<RefCell<VecDeque<WebViewEvent>>>,
 ) {
@@ -1532,6 +1719,7 @@ fn attach_handlers(
     {
         let events = Rc::clone(events);
         let motion_prefs = Rc::clone(motion_prefs);
+        let site_blocker = Rc::clone(blocker);
         let h = NavigationCompletedEventHandler::create(Box::new(move |sender, _args| {
             let (mut back, mut fwd) = (false, false);
             if let Some(wv) = sender {
@@ -1539,6 +1727,20 @@ fn attach_handlers(
                 apply_motion_cdp(&wv, fs, rm);
                 request_favicon(&wv, hwnd, tab_id, &events);
                 unsafe {
+                    let mut uri = PWSTR::null();
+                    if wv.Source(&mut uri).is_ok() {
+                        let page_url = pwstr_to_string(uri);
+                        if let Some(css) = site_blocker.borrow().site_cosmetic_css(&page_url) {
+                            if let Ok(css_json) = serde_json::to_string(&css) {
+                                let js = format!(
+                                    "(() => {{ let s = document.getElementById('kryon-site-cosmetic'); if (!s) {{ s = document.createElement('style'); s.id = 'kryon-site-cosmetic'; (document.head || document.documentElement).appendChild(s); }} s.textContent = {css_json}; }})()"
+                                );
+                                let js_w = HSTRING::from(js);
+                                let noop = ExecuteScriptCompletedHandler::create(Box::new(|_hr, _r| Ok(())));
+                                let _ = wv.ExecuteScript(&js_w, &noop);
+                            }
+                        }
+                    }
                     let mut b = windows::core::BOOL(0);
                     if wv.CanGoBack(&mut b).is_ok() {
                         back = b.as_bool();
@@ -2022,6 +2224,7 @@ fn attach_handlers(
     // Browser keyboard shortcut forwarding
     {
         let events = Rc::clone(events);
+        let shortcut_map = Rc::clone(shortcut_map);
         let h: ICoreWebView2AcceleratorKeyPressedEventHandler =
             AcceleratorKeyPressedEventHandler::create(Box::new(move |_sender, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -2043,7 +2246,7 @@ fn attach_handlers(
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     let alt = GetKeyState(VK_MENU.0 as i32) < 0;
 
-                    if is_browser_shortcut(vk, ctrl, shift, alt) {
+                    if shortcut_map.borrow().is_intercepted(vk, ctrl, shift, alt) {
                         let _ = args.SetHandled(true);
                         push_event(
                             &events,
@@ -2065,7 +2268,8 @@ fn attach_handlers(
     }
 }
 
-pub fn is_browser_shortcut(vk: u32, ctrl: bool, _shift: bool, alt: bool) -> bool {
+#[cfg(test)]
+pub fn is_browser_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
     const VK_F5: u32 = 0x74;
     const VK_F12: u32 = 0x7B;
     const VK_TAB: u32 = 0x09;
@@ -2083,9 +2287,15 @@ pub fn is_browser_shortcut(vk: u32, ctrl: bool, _shift: bool, alt: bool) -> bool
         if vk == VK_TAB || vk == VK_OEM_COMMA {
             return true;
         }
+        // Only intercept Ctrl+Shift+V / Ctrl+Shift+B / Ctrl+Shift+E so plain
+        // Ctrl+V (Paste), Ctrl+B (Bold), Ctrl+C (Copy), Ctrl+X (Cut), Ctrl+A (Select All)
+        // pass straight through to WebView2.
+        if shift && matches!(vk as u8, b'V' | b'B' | b'E') {
+            return true;
+        }
         if matches!(
             vk as u8,
-            b'T' | b'W' | b'N' | b'L' | b'R' | b'D' | b'H' | b'J' | b'B' | b'V' | b'1'..=b'9'
+            b'T' | b'W' | b'N' | b'L' | b'R' | b'D' | b'H' | b'J' | b'1'..=b'9'
         ) {
             return true;
         }
@@ -2231,5 +2441,22 @@ mod tests {
         assert!(!should_show_tab(None, 1));
         assert!(should_show_tab(Some(2), 2));
         assert!(!should_show_tab(Some(2), 1));
+    }
+
+    #[test]
+    fn browser_shortcuts_never_swallow_clipboard_or_editor_keys() {
+        assert!(!is_browser_shortcut(b'V' as u32, true, false, false));
+        assert!(!is_browser_shortcut(b'C' as u32, true, false, false));
+        assert!(!is_browser_shortcut(b'X' as u32, true, false, false));
+        assert!(!is_browser_shortcut(b'A' as u32, true, false, false));
+        assert!(!is_browser_shortcut(b'B' as u32, true, false, false));
+        assert!(!is_browser_shortcut(b'E' as u32, true, false, false));
+
+        assert!(is_browser_shortcut(b'V' as u32, true, true, false));
+        assert!(is_browser_shortcut(b'B' as u32, true, true, false));
+        assert!(is_browser_shortcut(b'E' as u32, true, true, false));
+        assert!(is_browser_shortcut(b'T' as u32, true, false, false));
+        assert!(is_browser_shortcut(b'W' as u32, true, false, false));
+        assert!(is_browser_shortcut(b'L' as u32, true, false, false));
     }
 }

@@ -93,9 +93,16 @@ pub enum PopupKind {
         index: usize,
         is_pinned: bool,
         is_muted: bool,
+        existing_groups: Vec<(u32, String, usize)>,
     },
     TabGroupSub {
         index: usize,
+        existing_groups: Vec<(u32, String, usize)>,
+    },
+    GroupContext {
+        group_id: u32,
+        name: String,
+        color_idx: usize,
     },
     ProfileMenu {
         name: String,
@@ -189,12 +196,18 @@ pub enum PopupAction {
     TabTogglePin(usize),
     TabToggleMute(usize),
     TabOpenGroupSub(usize),
+    TabAssignExistingGroup(usize, u32),
     TabGroupWork(usize),
     TabGroupDev(usize),
     TabGroupMedia(usize),
     TabGroupResearch(usize),
     TabGroupNew(usize),
     TabGroupNone(usize),
+    GroupNewTab(u32),
+    GroupRename(u32),
+    GroupSetColor(u32, usize),
+    GroupUngroup(u32),
+    GroupClose(u32),
     TabClose(usize),
     TabCloseOthers(usize),
     TabReopenClosed,
@@ -263,6 +276,7 @@ struct PopupState {
     parent_popup: Option<HWND>,
     is_submenu: bool,
     all_bookmarks: Vec<(String, String, String)>,
+    existing_groups: Vec<(u32, String, usize)>,
     result_slot: std::rc::Rc<RefCell<Option<PopupAction>>>,
 }
 
@@ -331,7 +345,15 @@ pub fn show_popup(
         }
         PopupKind::BookmarksToolbarSub => (s(226), s(112)),
         PopupKind::TabContext { .. } => (s(268), s(266)),
-        PopupKind::TabGroupSub { .. } => (s(210), s(204)),
+        PopupKind::TabGroupSub { ref existing_groups, .. } => {
+            let extra = if existing_groups.is_empty() {
+                0
+            } else {
+                existing_groups.len() as i32 * 30 + 9
+            };
+            (s(220), s(204 + extra))
+        }
+        PopupKind::GroupContext { .. } => (s(236), s(200)),
         PopupKind::ProfileMenu { signed_in, .. } => (s(272), s(if signed_in { 324 } else { 256 })),
         PopupKind::EditContext { .. } => (s(244), s(242)),
         PopupKind::WebContext {
@@ -427,6 +449,11 @@ pub fn show_popup(
             PopupKind::BookmarkOverflow { ref all_bookmarks, .. } => all_bookmarks.clone(),
             _ => Vec::new(),
         };
+        let existing_groups = match kind {
+            PopupKind::TabContext { ref existing_groups, .. } => existing_groups.clone(),
+            PopupKind::TabGroupSub { ref existing_groups, .. } => existing_groups.clone(),
+            _ => Vec::new(),
+        };
         let snap = PopupSnapshot {
             kind,
             dpi,
@@ -456,6 +483,7 @@ pub fn show_popup(
             parent_popup: None,
             is_submenu: false,
             all_bookmarks,
+            existing_groups,
             result_slot,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -1164,7 +1192,7 @@ fn paint_popup(state: &mut PopupState) {
                                 add_row(state, y, s(30), tr(lang, "sc_new_ember"), None, false, 7, PopupAction::NewEmberTab);
                             }
                         }
-                        PopupKind::TabContext { index, is_pinned, is_muted } => {
+                        PopupKind::TabContext { index, is_pinned, is_muted, .. } => {
                             let idx = *index;
                             let pin_lbl = if *is_pinned { tr(lang, "tab_unpin") } else { tr(lang, "tab_pin") };
                             let mute_lbl = if *is_muted { tr(lang, "tab_unmute") } else { tr(lang, "tab_mute") };
@@ -1178,8 +1206,23 @@ fn paint_popup(state: &mut PopupState) {
                             add_row(state, y, s(30), tr(lang, "tab_close_others"), None, false, 21, PopupAction::TabCloseOthers(idx)); y += s(30);
                             add_row(state, y, s(30), tr(lang, "reopen_tab"), Some("Ctrl+Shift+T"), false, 3, PopupAction::TabReopenClosed);
                         }
-                        PopupKind::TabGroupSub { index } => {
+                        PopupKind::TabGroupSub { index, existing_groups } => {
                             let idx = *index;
+                            if !existing_groups.is_empty() {
+                                for (gid, gname, cidx) in existing_groups {
+                                    let rc = RECT { left: pad, top: y, right: w - pad, bottom: y + s(30) };
+                                    let hit_i = state.hits.len();
+                                    if state.hover_idx == Some(hit_i) {
+                                        canvas.fill_round_rect(rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, sf(30), sf(7), th.tab_hover_bg, 255);
+                                    }
+                                    let dot_col = crate::tab::GROUP_COLORS[*cidx % crate::tab::GROUP_COLORS.len()];
+                                    canvas.fill_circle((rc.left + s(18)) as f32, (rc.top + rc.bottom) as f32 * 0.5, sf(5), dot_col, 255);
+                                    draw_text_ellipsis(buf.hdc(), state.assets.font_ui_sm, gname, RECT { left: rc.left + s(34), top: rc.top, right: rc.right - s(10), bottom: rc.bottom }, th.text_primary);
+                                    state.hits.push(HitItem { rect: rc, action: PopupAction::TabAssignExistingGroup(idx, *gid) });
+                                    y += s(30);
+                                }
+                                y += s(3); sep(y); y += s(6);
+                            }
                             let presets: [(&str, Rgb, PopupAction); 4] = [
                                 (tr(lang, "grp_work"), Rgb::new(0x38, 0xBD, 0xF8), PopupAction::TabGroupWork(idx)),
                                 (tr(lang, "grp_dev"), Rgb::new(0xA8, 0x55, 0xF7), PopupAction::TabGroupDev(idx)),
@@ -1203,6 +1246,31 @@ fn paint_popup(state: &mut PopupState) {
                             y += s(3); sep(y); y += s(6);
                             add_row(state, y, s(30), tr(lang, "tab_new_group"), None, false, 5, PopupAction::TabGroupNew(idx)); y += s(30);
                             add_row(state, y, s(30), tr(lang, "tab_remove_group"), None, false, 21, PopupAction::TabGroupNone(idx));
+                        }
+                        PopupKind::GroupContext { group_id, name, color_idx } => {
+                            let gid = *group_id;
+                            draw_text_ellipsis(buf.hdc(), state.assets.font_ui_bold, name, RECT { left: pad + s(10), top: y + s(2), right: w - pad - s(10), bottom: y + s(24) }, th.text_primary);
+                            y += s(26);
+                            let count = crate::tab::GROUP_COLORS.len() as i32;
+                            let sw_gap = (w - pad * 2 - s(20)) / count;
+                            let cy = (y + s(14)) as f32;
+                            for (ci, &col) in crate::tab::GROUP_COLORS.iter().enumerate() {
+                                let cx = (pad + s(10) + sw_gap * ci as i32 + sw_gap / 2) as f32;
+                                let r = sf(8);
+                                let hit_i = state.hits.len();
+                                let rc = RECT { left: (cx - sf(12)) as i32, top: y + s(2), right: (cx + sf(12)) as i32, bottom: y + s(26) };
+                                if *color_idx == ci || state.hover_idx == Some(hit_i) {
+                                    canvas.stroke_circle(cx, cy, r + 2.5 * dpi as f32 / 96.0, 1.6, if *color_idx == ci { th.text_primary } else { col }, 235);
+                                }
+                                canvas.fill_circle(cx, cy, r, col, 255);
+                                state.hits.push(HitItem { rect: rc, action: PopupAction::GroupSetColor(gid, ci) });
+                            }
+                            y += s(32);
+                            sep(y); y += s(6);
+                            add_row(state, y, s(30), tr(lang, "grp_new_tab"), None, false, 5, PopupAction::GroupNewTab(gid)); y += s(30);
+                            add_row(state, y, s(30), tr(lang, "grp_rename"), None, false, 12, PopupAction::GroupRename(gid)); y += s(30);
+                            add_row(state, y, s(30), tr(lang, "grp_ungroup"), None, false, 15, PopupAction::GroupUngroup(gid)); y += s(30);
+                            add_row(state, y, s(30), tr(lang, "grp_close"), None, false, 21, PopupAction::GroupClose(gid));
                         }
                         PopupKind::Memory => {
                             let lim = if state.snap.limit_mb == 0 { tr(lang, "disable").to_string() } else { format!("{} MB", state.snap.limit_mb) };
@@ -1496,6 +1564,7 @@ unsafe fn open_bookmark_folder_submenu(state: &mut PopupState, row_rect: RECT, f
         parent_popup: Some(state.hwnd),
         is_submenu: true,
         all_bookmarks: state.all_bookmarks.clone(),
+        existing_groups: Vec::new(),
         result_slot: Rc::clone(&state.result_slot),
     });
     SetWindowLongPtrW(sub_hwnd, GWLP_USERDATA, Box::into_raw(sub_state) as isize);
@@ -1513,8 +1582,13 @@ unsafe fn open_tab_group_submenu(state: &mut PopupState, row_rect: RECT, tab_ind
     }
     let dpi = state.snap.dpi;
     let s = |v: i32| scale(v, dpi);
-    let sub_w = s(210);
-    let sub_h = s(204);
+    let extra_h = if state.existing_groups.is_empty() {
+        0
+    } else {
+        state.existing_groups.len() as i32 * 30 + 9
+    };
+    let sub_w = s(220);
+    let sub_h = s(204 + extra_h);
 
     let mut pt_r = POINT { x: row_rect.right, y: row_rect.top };
     let mut pt_l = POINT { x: row_rect.left, y: row_rect.top };
@@ -1560,7 +1634,10 @@ unsafe fn open_tab_group_submenu(state: &mut PopupState, row_rect: RECT, tab_ind
     );
 
     let snap = PopupSnapshot {
-        kind: PopupKind::TabGroupSub { index: tab_index },
+        kind: PopupKind::TabGroupSub {
+            index: tab_index,
+            existing_groups: state.existing_groups.clone(),
+        },
         dpi,
         theme: state.snap.theme,
         lang: state.snap.lang,
@@ -1588,6 +1665,7 @@ unsafe fn open_tab_group_submenu(state: &mut PopupState, row_rect: RECT, tab_ind
         parent_popup: Some(state.hwnd),
         is_submenu: true,
         all_bookmarks: Vec::new(),
+        existing_groups: state.existing_groups.clone(),
         result_slot: Rc::clone(&state.result_slot),
     });
     SetWindowLongPtrW(sub_hwnd, GWLP_USERDATA, Box::into_raw(sub_state) as isize);
@@ -1679,6 +1757,7 @@ unsafe fn open_toolbar_submenu(state: &mut PopupState, row_rect: RECT) {
         parent_popup: Some(state.hwnd),
         is_submenu: true,
         all_bookmarks: Vec::new(),
+        existing_groups: state.existing_groups.clone(),
         result_slot: Rc::clone(&state.result_slot),
     });
     SetWindowLongPtrW(sub_hwnd, GWLP_USERDATA, Box::into_raw(sub_state) as isize);

@@ -95,6 +95,9 @@ pub enum PageAction {
     ChangeDownloadFolder,
     ToggleAskDownloadLocation,
     ToggleAdBlock,
+    ToggleEasyList,
+    ToggleEasyPrivacy,
+    UpdateFilterLists,
     ToggleStopAutoplay,
     ToggleNotifications,
     ClearHistory,
@@ -107,6 +110,8 @@ pub enum PageAction {
     ToggleHardwareAccel,
     ToggleForceSmoothAnimations,
     ToggleReducedMotion,
+    RebindShortcut(String),
+    ResetShortcuts,
     GoogleSignIn,
     GoogleSignOut,
     GoogleSyncNow,
@@ -152,6 +157,9 @@ pub struct SettingsRuntime<'a> {
     pub is_portable: bool,
     pub is_default_browser: bool,
     pub is_browser_registered: bool,
+    pub filter_lists_status: &'a str,
+    pub filter_lists_busy: bool,
+    pub capturing_shortcut: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -884,6 +892,17 @@ pub fn paint_settings_page(
         SettingsSection::Privacy => {
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "block_ads_trackers"), &format!("{blocked_session} {} ({rule_count} {})", tr(lang, "requests_blocked_mid"), tr(lang, "rules_word")), config.adblock_enabled, PageAction::ToggleAdBlock);
             y += s(60); divider(y); y += s(6);
+            draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "easylist_lbl"), tr(lang, "easylist_desc"), config.easylist_enabled, PageAction::ToggleEasyList);
+            y += s(60); divider(y); y += s(6);
+            draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "easyprivacy_lbl"), tr(lang, "easyprivacy_desc"), config.easyprivacy_enabled, PageAction::ToggleEasyPrivacy);
+            y += s(60); divider(y); y += s(10);
+
+            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "filter_lists_lbl"), RECT { left, top: y + s(8), right: right - s(140), bottom: y + s(30) }, theme.text_primary);
+            draw_text_ellipsis(hdc, assets.font_badge, runtime.filter_lists_status, RECT { left, top: y + s(30), right: right - s(140), bottom: y + s(48) }, theme.text_muted);
+            let fl_lbl = if runtime.filter_lists_busy { tr(lang, "updating_filters_btn") } else { tr(lang, "update_filters_btn") };
+            draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(126), top: y + s(10), right, bottom: y + s(42) }, fl_lbl, PageAction::UpdateFilterLists);
+            y += s(62); divider(y); y += s(6);
+
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "stop_autoplay"), tr(lang, "stop_autoplay_desc"), config.stop_autoplay, PageAction::ToggleStopAutoplay);
             y += s(60); divider(y); y += s(6);
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "win_notifications"), tr(lang, "win_notifications_desc"), config.windows_notifications, PageAction::ToggleNotifications);
@@ -995,26 +1014,87 @@ pub fn paint_settings_page(
             y += s(68);
         }
         SettingsSection::Shortcuts => {
-            let list = [
-                (tr(lang, "sc_new_tab"), "Ctrl+T"),
-                (tr(lang, "sc_new_window"), "Ctrl+N"),
-                (tr(lang, "sc_new_private"), "Ctrl+Shift+N"),
-                (tr(lang, "sc_new_ember"), "Ctrl+Shift+E"),
-                (tr(lang, "sc_close_tab"), "Ctrl+W"),
-                (tr(lang, "sc_reopen_tab"), "Ctrl+Shift+T"),
-                (tr(lang, "sc_focus_addr"), "Ctrl+L / Alt+D"),
-                (tr(lang, "sc_toggle_vtabs"), "Ctrl+Shift+V"),
-                (tr(lang, "sc_toggle_bmbar"), "Ctrl+Shift+B"),
-                (tr(lang, "sc_bookmark_page"), "Ctrl+D"),
-                (tr(lang, "sc_history_dl"), "Ctrl+H / Ctrl+J"),
-                (tr(lang, "settings"), "Ctrl+,"),
-                (tr(lang, "sc_fullscreen"), "F11"),
-                (tr(lang, "devtools"), "F12"),
-            ];
-            for (name, key) in list {
-                draw_text_ellipsis(hdc, assets.font_ui_sm, name, RECT { left, top: y + s(6), right: right - s(160), bottom: y + s(30) }, theme.text_primary);
-                draw_text_ellipsis(hdc, assets.font_badge, key, RECT { left: right - s(150), top: y + s(6), right, bottom: y + s(30) }, theme.accent);
-                y += s(34);
+            let smap = crate::shortcuts::ShortcutMap::from_overrides(&config.custom_shortcuts);
+            draw_text_ellipsis(
+                hdc,
+                assets.font_badge,
+                tr(lang, "sc_click_rebind_hint"),
+                RECT { left, top: y + s(4), right: right - s(138), bottom: y + s(32) },
+                theme.text_muted,
+            );
+            draw_btn(
+                canvas,
+                hdc,
+                &mut hits,
+                RECT { left: right - s(130), top: y + s(2), right, bottom: y + s(32) },
+                tr(lang, "sc_reset_defaults"),
+                PageAction::ResetShortcuts,
+            );
+            y += s(44);
+            divider(y);
+            y += s(6);
+
+            for &action in crate::shortcuts::ShortcutAction::ALL {
+                let id = action.id();
+                let is_capturing = runtime.capturing_shortcut == Some(id);
+                let label = tr(lang, action.label_key());
+                let key_text = if is_capturing {
+                    tr(lang, "sc_press_keys").to_string()
+                } else {
+                    smap.binding_for(action).format_label()
+                };
+
+                draw_text_ellipsis(
+                    hdc,
+                    assets.font_ui_sm,
+                    label,
+                    RECT { left, top: y + s(6), right: right - s(166), bottom: y + s(32) },
+                    theme.text_primary,
+                );
+
+                let pill_w = s(142);
+                let pill_rc = RECT {
+                    left: right - pill_w,
+                    top: y + s(5),
+                    right,
+                    bottom: y + s(33),
+                };
+                let pill_hov = hover_idx == Some(hits.len());
+                canvas.fill_round_rect(
+                    pill_rc.left as f32,
+                    pill_rc.top as f32,
+                    rect_w(&pill_rc),
+                    rect_h(&pill_rc),
+                    sf(8),
+                    if is_capturing {
+                        theme.accent
+                    } else if pill_hov {
+                        theme.card_hover_bg
+                    } else {
+                        theme.card_bg
+                    },
+                    if is_capturing { 48 } else { 255 },
+                );
+                canvas.stroke_round_rect(
+                    pill_rc.left as f32 + 0.5,
+                    pill_rc.top as f32 + 0.5,
+                    rect_w(&pill_rc) - 1.0,
+                    rect_h(&pill_rc) - 1.0,
+                    sf(8),
+                    if is_capturing { 1.4 } else { 1.0 },
+                    if is_capturing || pill_hov { theme.accent } else { theme.border },
+                    235,
+                );
+                draw_text_centered(
+                    hdc,
+                    assets.font_badge,
+                    &key_text,
+                    pill_rc,
+                    if is_capturing { theme.text_primary } else { theme.accent },
+                );
+                push_hit(&mut hits, pill_rc, PageAction::RebindShortcut(id.to_string()));
+
+                y += s(38);
                 divider(y);
                 y += s(4);
             }

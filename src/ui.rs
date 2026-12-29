@@ -73,6 +73,14 @@ pub struct GroupRect {
     pub count: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TabDragVisual {
+    pub dragging_tab: Option<usize>,
+    pub dragging_group: Option<u32>,
+    pub drop_bar: Option<RECT>,
+    pub highlight_group: Option<u32>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BookmarkRect {
     pub index: usize,
@@ -105,6 +113,7 @@ pub struct LayoutRects {
     pub sep_right_x: i32,
     pub tabs: Vec<TabRect>,
     pub group_headers: Vec<GroupRect>,
+    pub group_spans: Vec<(u32, RECT)>,
     pub bookmark_items: Vec<BookmarkRect>,
     pub bookmark_folders: Vec<(String, RECT)>,
     pub bookmark_overflow_btn: RECT,
@@ -215,6 +224,7 @@ impl LayoutRects {
                 sep_right_x: wn.left - s(6),
                 tabs: Vec::new(),
                 group_headers: Vec::new(),
+                group_spans: Vec::new(),
                 bookmark_items: Vec::new(),
                 bookmark_folders: Vec::new(),
                 bookmark_overflow_btn: empty_rect(),
@@ -459,6 +469,7 @@ impl LayoutRects {
         // --- Tab Strip (Safari / Horizontal) OR Vertical Sidebar (Expanded / Collapsed Circles) ---
         let mut tabs = Vec::new();
         let mut group_headers = Vec::new();
+        let mut group_spans = Vec::new();
         let mut vtab_list_clip = empty_rect();
         let mut vtab_collapse_btn = empty_rect();
         let mut vtab_max_scroll = 0;
@@ -551,26 +562,83 @@ impl LayoutRects {
             let ts_btn_y = tab_strip.top + (tabstrip_h - ts_btn) / 2;
             let tabs_right = (win_min.left - ts_btn * 2 - s(18)).max(tabs_left + s(60));
             let avail = tabs_right - tabs_left;
-            let pinned_count = tabs_mgr.tabs().iter().filter(|t| t.is_pinned).count() as i32;
-            let unpinned_count = (tabs_mgr.len() as i32 - pinned_count).max(0);
             let gap = s(4);
             let pin_w = s(36);
-            let rem_avail = (avail - pinned_count * (pin_w + gap)).max(s(60));
-            let reg_w = if unpinned_count > 0 {
-                ((rem_avail - gap * (unpinned_count - 1)) / unpinned_count).clamp(s(80), s(228))
+            let pinned_count = tabs_mgr.tabs().iter().filter(|t| t.is_pinned).count() as i32;
+            let mut seen_groups_calc: Vec<u32> = Vec::new();
+            let mut group_pills_w = 0i32;
+            let mut group_pill_count = 0i32;
+            let mut visible_unpinned = 0i32;
+            let group_pill_width = |gid: u32| -> i32 {
+                if let Some(grp) = tabs_mgr.group_by_id(gid) {
+                    let count = tabs_mgr.tabs().iter().filter(|t| t.group_id == Some(gid)).count();
+                    let lbl = if grp.collapsed {
+                        format!("{} ({count})", grp.name)
+                    } else {
+                        grp.name.clone()
+                    };
+                    (lbl.chars().count() as i32 * s(6) + s(26)).clamp(s(46), s(132))
+                } else {
+                    s(52)
+                }
+            };
+            for tab in tabs_mgr.tabs() {
+                if tab.is_pinned { continue; }
+                if let Some(gid) = tab.group_id {
+                    if !seen_groups_calc.contains(&gid) {
+                        seen_groups_calc.push(gid);
+                        group_pills_w += group_pill_width(gid) + gap;
+                        group_pill_count += 1;
+                    }
+                    if tabs_mgr.group_by_id(gid).map(|g| g.collapsed).unwrap_or(false) {
+                        continue;
+                    }
+                }
+                visible_unpinned += 1;
+            }
+            let _ = group_pill_count;
+            let rem_avail = (avail - pinned_count * (pin_w + gap) - group_pills_w).max(s(60));
+            let reg_w = if visible_unpinned > 0 {
+                ((rem_avail - gap * (visible_unpinned - 1)) / visible_unpinned).clamp(s(76), s(228))
             } else {
                 s(184)
             };
             let tab_margin_y = s(4);
             let tab_h = (tabstrip_h - tab_margin_y * 2).max(s(22));
             let mut cur_x = tabs_left;
+            let mut seen_groups: Vec<u32> = Vec::new();
+            let mut span_map: Vec<(u32, i32, i32)> = Vec::new();
             for (i, tab) in tabs_mgr.tabs().iter().enumerate() {
+                if !tab.is_pinned {
+                    if let Some(gid) = tab.group_id {
+                        if !seen_groups.contains(&gid) {
+                            seen_groups.push(gid);
+                            let count = tabs_mgr.tabs().iter().filter(|t| t.group_id == Some(gid)).count();
+                            let gw = group_pill_width(gid);
+                            let gbounds = rect_xywh(cur_x, tab_strip.top + tab_margin_y + s(2), gw, (tab_h - s(4)).max(s(18)));
+                            group_headers.push(GroupRect { group_id: gid, bounds: gbounds, count });
+                            span_map.push((gid, gbounds.left, gbounds.right));
+                            cur_x += gw + gap;
+                        }
+                        if tabs_mgr.group_by_id(gid).map(|g| g.collapsed).unwrap_or(false) {
+                            continue;
+                        }
+                    }
+                }
                 let tw = if tab.is_pinned { pin_w } else { reg_w };
                 let bounds = rect_xywh(cur_x, tab_strip.top + tab_margin_y, tw, tab_h);
                 let close = if tab.is_pinned { empty_rect() } else { rect_xywh(bounds.right - s(24), bounds.top + (tab_h - s(17)) / 2, s(17), s(17)) };
                 let mute = if !tab.is_pinned && (tab.is_playing_audio || tab.is_muted) { Some(rect_xywh(close.left - s(20), close.top, s(17), s(17))) } else { None };
                 tabs.push(TabRect { tab_index: i, bounds, close, mute, is_pinned_tile: tab.is_pinned });
+                if let Some(gid) = tab.group_id {
+                    if let Some(entry) = span_map.iter_mut().find(|(g, _, _)| *g == gid) {
+                        entry.2 = bounds.right;
+                    }
+                }
                 cur_x += tw + gap;
+            }
+            for (gid, lx, rx) in span_map {
+                group_spans.push((gid, RECT { left: lx, top: tab_strip.bottom - s(3), right: rx, bottom: tab_strip.bottom }));
             }
             new_tab = rect_xywh(cur_x + s(4), ts_btn_y, ts_btn, ts_btn);
             new_private = rect_xywh(new_tab.right + s(3), ts_btn_y, ts_btn, ts_btn);
@@ -584,22 +652,76 @@ impl LayoutRects {
             let tabs_left = strip_pad_x;
             let tabs_right = (new_tab.left - s(8)).max(tabs_left + s(60));
             let avail = tabs_right - tabs_left;
-            let pinned_count = tabs_mgr.tabs().iter().filter(|t| t.is_pinned).count() as i32;
-            let unpinned_count = (tabs_mgr.len() as i32 - pinned_count).max(0);
             let gap = s(4);
             let pin_w = s(36);
-            let rem_avail = (avail - pinned_count * (pin_w + gap)).max(s(60));
-            let reg_w = if unpinned_count > 0 { ((rem_avail - gap * (unpinned_count - 1)) / unpinned_count).max(s(68)) } else { s(180) };
+            let pinned_count = tabs_mgr.tabs().iter().filter(|t| t.is_pinned).count() as i32;
+            let mut seen_groups_calc: Vec<u32> = Vec::new();
+            let mut group_pills_w = 0i32;
+            let mut visible_unpinned = 0i32;
+            let group_pill_width = |gid: u32| -> i32 {
+                if let Some(grp) = tabs_mgr.group_by_id(gid) {
+                    let count = tabs_mgr.tabs().iter().filter(|t| t.group_id == Some(gid)).count();
+                    let lbl = if grp.collapsed {
+                        format!("{} ({count})", grp.name)
+                    } else {
+                        grp.name.clone()
+                    };
+                    (lbl.chars().count() as i32 * s(6) + s(26)).clamp(s(46), s(132))
+                } else {
+                    s(52)
+                }
+            };
+            for tab in tabs_mgr.tabs() {
+                if tab.is_pinned { continue; }
+                if let Some(gid) = tab.group_id {
+                    if !seen_groups_calc.contains(&gid) {
+                        seen_groups_calc.push(gid);
+                        group_pills_w += group_pill_width(gid) + gap;
+                    }
+                    if tabs_mgr.group_by_id(gid).map(|g| g.collapsed).unwrap_or(false) {
+                        continue;
+                    }
+                }
+                visible_unpinned += 1;
+            }
+            let rem_avail = (avail - pinned_count * (pin_w + gap) - group_pills_w).max(s(60));
+            let reg_w = if visible_unpinned > 0 { ((rem_avail - gap * (visible_unpinned - 1)) / visible_unpinned).max(s(64)) } else { s(180) };
             let tab_margin_y = s(4);
             let tab_h = (tabstrip_h - tab_margin_y * 2).max(s(20));
             let mut cur_x = tabs_left;
+            let mut seen_groups: Vec<u32> = Vec::new();
+            let mut span_map: Vec<(u32, i32, i32)> = Vec::new();
             for (i, tab) in tabs_mgr.tabs().iter().enumerate() {
+                if !tab.is_pinned {
+                    if let Some(gid) = tab.group_id {
+                        if !seen_groups.contains(&gid) {
+                            seen_groups.push(gid);
+                            let count = tabs_mgr.tabs().iter().filter(|t| t.group_id == Some(gid)).count();
+                            let gw = group_pill_width(gid);
+                            let gbounds = rect_xywh(cur_x, tab_strip.top + tab_margin_y + s(2), gw, (tab_h - s(4)).max(s(16)));
+                            group_headers.push(GroupRect { group_id: gid, bounds: gbounds, count });
+                            span_map.push((gid, gbounds.left, gbounds.right));
+                            cur_x += gw + gap;
+                        }
+                        if tabs_mgr.group_by_id(gid).map(|g| g.collapsed).unwrap_or(false) {
+                            continue;
+                        }
+                    }
+                }
                 let tw = if tab.is_pinned { pin_w } else { reg_w };
                 let bounds = rect_xywh(cur_x, tab_strip.top + tab_margin_y, tw, tab_h);
                 let close = if tab.is_pinned { empty_rect() } else { rect_xywh(bounds.right - s(24), bounds.top + (tab_h - s(17)) / 2, s(17), s(17)) };
                 let mute = if !tab.is_pinned && (tab.is_playing_audio || tab.is_muted) { Some(rect_xywh(close.left - s(20), close.top, s(17), s(17))) } else { None };
                 tabs.push(TabRect { tab_index: i, bounds, close, mute, is_pinned_tile: tab.is_pinned });
+                if let Some(gid) = tab.group_id {
+                    if let Some(entry) = span_map.iter_mut().find(|(g, _, _)| *g == gid) {
+                        entry.2 = bounds.right;
+                    }
+                }
                 cur_x += tw + gap;
+            }
+            for (gid, lx, rx) in span_map {
+                group_spans.push((gid, RECT { left: lx, top: tab_strip.bottom - s(3), right: rx, bottom: tab_strip.bottom }));
             }
         }
 
@@ -759,6 +881,7 @@ impl LayoutRects {
             sep_right_x,
             tabs,
             group_headers,
+            group_spans,
             bookmark_items,
             bookmark_folders,
             bookmark_overflow_btn,
@@ -928,11 +1051,13 @@ pub fn paint_chrome(
     is_bookmarked: bool,
     is_maximized: bool,
     ram_mb: u32,
+    memory_ratio: f32,
     vtab_scroll: i32,
     panel_open: bool,
     load_progress: f32,
     load_fade: f32,
     load_phase: f32,
+    drag_visual: Option<&TabDragVisual>,
 ) {
     let s = |v: i32| scale(v, layout.dpi) as f32;
     let stroke = (1.4 * layout.dpi as f32 / 96.0).max(1.1);
@@ -1130,11 +1255,34 @@ pub fn paint_chrome(
 
         if layout.memory_pill.right > layout.memory_pill.left {
             let mp = &layout.memory_pill;
-            if hover == HitTarget::MemoryPill {
-                canvas.fill_round_rect(mp.left as f32, mp.top as f32, rect_w(mp), rect_h(mp), s(12), theme.card_hover_bg, 255);
+            let mem_ratio = memory_ratio.clamp(0.0, 1.0);
+            let mem_col = if mem_ratio >= 0.85 {
+                Rgb::new(0xF4, 0x3F, 0x5E)
+            } else if mem_ratio >= 0.65 {
+                Rgb::new(0xF5, 0x9E, 0x0B)
+            } else {
+                Rgb::new(0x10, 0xB9, 0x81)
+            };
+            let glow_alpha = if mem_ratio >= 0.85 {
+                48
+            } else if mem_ratio >= 0.65 {
+                34
+            } else if hover == HitTarget::MemoryPill {
+                26
+            } else {
+                0
+            };
+            if glow_alpha > 0 {
+                canvas.fill_round_rect(mp.left as f32, mp.top as f32, rect_w(mp), rect_h(mp), s(12), mem_col, glow_alpha);
             }
-            canvas.icon_flame(mp.left as f32 + s(13), center_y(mp), s(11), stroke, Rgb::new(0x10, 0xB9, 0x81), 255);
-            draw_text_ellipsis(hdc, assets.font_badge, &format!("{ram_mb} MB"), RECT { left: mp.left + scale(24, layout.dpi), top: mp.top, right: mp.right - scale(4, layout.dpi), bottom: mp.bottom }, theme.text_primary);
+            if hover == HitTarget::MemoryPill {
+                canvas.fill_round_rect(mp.left as f32, mp.top as f32, rect_w(mp), rect_h(mp), s(12), theme.card_hover_bg, 210);
+            }
+            if mem_ratio >= 0.65 {
+                canvas.stroke_round_rect(mp.left as f32 + 0.5, mp.top as f32 + 0.5, rect_w(mp) - 1.0, rect_h(mp) - 1.0, s(12), 1.0, mem_col, if mem_ratio >= 0.85 { 170 } else { 115 });
+            }
+            canvas.icon_flame(mp.left as f32 + s(13), center_y(mp), s(11), stroke, mem_col, 255);
+            draw_text_ellipsis(hdc, assets.font_badge, &format!("{ram_mb} MB"), RECT { left: mp.left + scale(24, layout.dpi), top: mp.top, right: mp.right - scale(4, layout.dpi), bottom: mp.bottom }, if mem_ratio >= 0.85 { mem_col } else { theme.text_primary });
         }
 
         draw_icon_btn_bg(canvas, &layout.menu, s(7), hover == HitTarget::Menu, theme);
@@ -1188,14 +1336,24 @@ pub fn paint_chrome(
         unsafe { let _ = IntersectClipRect(hdc, layout.vtab_list_clip.left, layout.vtab_list_clip.top, layout.vtab_list_clip.right, layout.vtab_list_clip.bottom); }
         for gr in &layout.group_headers {
             if let Some(grp) = tabs.group_by_id(gr.group_id) {
-                canvas.fill_round_rect(gr.bounds.left as f32, gr.bounds.top as f32, rect_w(&gr.bounds), rect_h(&gr.bounds), s(6), theme.tab_hover_bg, 255);
-                canvas.fill_circle(gr.bounds.left as f32 + s(11), center_y(&gr.bounds), s(4), grp.color(), 255);
+                let gcol = grp.color();
+                let is_hi = drag_visual.and_then(|d| d.highlight_group) == Some(gr.group_id);
+                let is_drag = drag_visual.and_then(|d| d.dragging_group) == Some(gr.group_id);
+                let is_hov = hover == HitTarget::GroupHeader(gr.group_id);
+                canvas.fill_round_rect(gr.bounds.left as f32, gr.bounds.top as f32, rect_w(&gr.bounds), rect_h(&gr.bounds), s(6), if is_hi { gcol } else { theme.tab_hover_bg }, if is_hi { 75 } else if is_drag { 130 } else if is_hov { 255 } else { 220 });
+                if is_hi || is_drag {
+                    canvas.stroke_round_rect(gr.bounds.left as f32 + 0.5, gr.bounds.top as f32 + 0.5, rect_w(&gr.bounds) - 1.0, rect_h(&gr.bounds) - 1.0, s(6), 1.4, gcol, 240);
+                }
+                canvas.fill_circle(gr.bounds.left as f32 + s(11), center_y(&gr.bounds), s(4), gcol, 255);
                 let arrow = if grp.collapsed { "▸ " } else { "▾ " };
                 draw_text_ellipsis(hdc, assets.font_badge, &format!("{arrow}{}", grp.name), RECT { left: gr.bounds.left + scale(20, layout.dpi), top: gr.bounds.top, right: gr.bounds.right - scale(26, layout.dpi), bottom: gr.bounds.bottom }, theme.text_primary);
                 draw_text_centered(hdc, assets.font_badge, &gr.count.to_string(), RECT { left: gr.bounds.right - scale(24, layout.dpi), top: gr.bounds.top, right: gr.bounds.right - scale(4, layout.dpi), bottom: gr.bounds.bottom }, theme.text_muted);
             }
         }
-        paint_tabs_list(hdc, canvas, assets, layout, theme, lang, config, tabs, tab_favicons, host_favicons, hover, stroke, true, load_phase);
+        paint_tabs_list(hdc, canvas, assets, layout, theme, lang, config, tabs, tab_favicons, host_favicons, hover, stroke, true, load_phase, drag_visual);
+        if let Some(bar) = drag_visual.and_then(|d| d.drop_bar) {
+            canvas.fill_round_rect(bar.left as f32, bar.top as f32, rect_w(&bar).max(2.0), rect_h(&bar).max(2.0), s(2), theme.accent, 255);
+        }
         unsafe { let _ = RestoreDC(hdc, saved_dc); }
         if layout.vtab_max_scroll > 0 {
             draw_scrollbar(canvas, layout.vtab_sidebar.right - scale(6, layout.dpi), layout.vtab_list_clip.top + scale(4, layout.dpi), layout.vtab_list_clip.bottom - layout.vtab_list_clip.top - scale(8, layout.dpi), vtab_scroll, layout.vtab_max_scroll, layout.dpi, theme);
@@ -1208,7 +1366,29 @@ pub fn paint_chrome(
                 canvas.draw_image(img, layout.logo_icon.left as f32, layout.logo_icon.top as f32, rect_w(&layout.logo_icon), rect_h(&layout.logo_icon));
             }
         }
-        paint_tabs_list(hdc, canvas, assets, layout, theme, lang, config, tabs, tab_favicons, host_favicons, hover, stroke, false, load_phase);
+        for &(gid, ref span) in &layout.group_spans {
+            if let Some(grp) = tabs.group_by_id(gid) {
+                canvas.fill_round_rect(span.left as f32, span.top as f32, rect_w(span), rect_h(span).max(2.0), 1.5, grp.color(), 220);
+            }
+        }
+        for gr in &layout.group_headers {
+            if let Some(grp) = tabs.group_by_id(gr.group_id) {
+                let gcol = grp.color();
+                let is_hi = drag_visual.and_then(|d| d.highlight_group) == Some(gr.group_id);
+                let is_drag = drag_visual.and_then(|d| d.dragging_group) == Some(gr.group_id);
+                let is_hov = hover == HitTarget::GroupHeader(gr.group_id);
+                let rad = rect_h(&gr.bounds) * 0.5;
+                canvas.fill_round_rect(gr.bounds.left as f32, gr.bounds.top as f32, rect_w(&gr.bounds), rect_h(&gr.bounds), rad, gcol, if is_hi { 115 } else if is_hov { 76 } else if is_drag { 32 } else { 52 });
+                canvas.stroke_round_rect(gr.bounds.left as f32 + 0.5, gr.bounds.top as f32 + 0.5, rect_w(&gr.bounds) - 1.0, rect_h(&gr.bounds) - 1.0, rad, if is_hi { 1.6 } else { 1.1 }, gcol, 230);
+                canvas.fill_circle(gr.bounds.left as f32 + s(10), center_y(&gr.bounds), s(3), gcol, 255);
+                let lbl = if grp.collapsed { format!("{} ({})", grp.name, gr.count) } else { grp.name.clone() };
+                draw_text_ellipsis(hdc, assets.font_badge, &lbl, RECT { left: gr.bounds.left + scale(17, layout.dpi), top: gr.bounds.top, right: gr.bounds.right - scale(8, layout.dpi), bottom: gr.bounds.bottom }, theme.text_primary);
+            }
+        }
+        paint_tabs_list(hdc, canvas, assets, layout, theme, lang, config, tabs, tab_favicons, host_favicons, hover, stroke, false, load_phase, drag_visual);
+        if let Some(bar) = drag_visual.and_then(|d| d.drop_bar) {
+            canvas.fill_round_rect(bar.left as f32, bar.top as f32, rect_w(&bar).max(2.0), rect_h(&bar).max(2.0), s(2), theme.accent, 255);
+        }
         draw_icon_btn_bg(canvas, &layout.new_tab, s(6), hover == HitTarget::NewTab, theme);
         canvas.icon_plus(center_x(&layout.new_tab), center_y(&layout.new_tab), s(11), stroke, theme.text_primary, 225);
         draw_icon_btn_bg(canvas, &layout.new_private, s(6), hover == HitTarget::NewPrivateTab, theme);
@@ -1308,6 +1488,7 @@ fn paint_tabs_list(
     stroke: f32,
     is_vertical: bool,
     load_phase: f32,
+    drag_visual: Option<&TabDragVisual>,
 ) {
     let s = |v: i32| scale(v, layout.dpi) as f32;
     let sf = |v: f32| v * layout.dpi as f32 / 96.0;
@@ -1317,7 +1498,8 @@ fn paint_tabs_list(
     for tr in &layout.tabs {
         let tab = &tabs.tabs()[tr.tab_index];
         let is_active = tr.tab_index == active_idx;
-        let is_hovered = hover == HitTarget::Tab(tr.tab_index) || hover == HitTarget::TabClose(tr.tab_index) || hover == HitTarget::TabMute(tr.tab_index);
+        let is_dragged = drag_visual.and_then(|d| d.dragging_tab) == Some(tr.tab_index);
+        let is_hovered = !is_dragged && (hover == HitTarget::Tab(tr.tab_index) || hover == HitTarget::TabClose(tr.tab_index) || hover == HitTarget::TabMute(tr.tab_index));
         let x = tr.bounds.left as f32;
         let y = tr.bounds.top as f32;
         let w = rect_w(&tr.bounds);
@@ -1327,13 +1509,22 @@ fn paint_tabs_list(
         if tr.is_pinned_tile && layout.vtab_collapsed {
             let r = w * 0.5;
             if is_active {
-                canvas.fill_round_rect(x, y, w, h, r, theme.tab_active_bg, 255);
+                canvas.fill_round_rect(x, y, w, h, r, theme.tab_active_bg, if is_dragged { 130 } else { 255 });
                 canvas.stroke_gradient_round_rect(x + 0.75, y + 0.75, w - 1.5, h - 1.5, r, 1.6, accent, theme.accent_warm, 255);
             } else if is_hovered {
                 canvas.fill_round_rect(x, y, w, h, r, theme.tab_hover_bg, 235);
+            } else if tab.group_id.is_some() {
+                canvas.stroke_circle(x + r, y + r, r - 0.75, 1.4, accent, 200);
             }
             if tab.is_loading {
-                canvas.stroke_arc(x + r, y + r, s(8), load_phase, 250.0, stroke * 1.1, accent, 255);
+                let orbit_r = s(8);
+                canvas.stroke_circle(x + r, y + r, orbit_r, stroke * 0.75, theme.border, 150);
+                canvas.stroke_arc(x + r, y + r, orbit_r, load_phase, 210.0, stroke * 1.15, accent, 255);
+                let ang = load_phase.to_radians();
+                let dx = x + r + ang.cos() * orbit_r;
+                let dy = y + r + ang.sin() * orbit_r;
+                canvas.fill_radial_glow(dx, dy, sf(4.5), sf(4.5), accent, 120);
+                canvas.fill_circle(dx, dy, sf(1.9), theme.accent_warm, 255);
             } else if is_newtab_url(&tab.url) {
                 if tab.is_private {
                     canvas.icon_flame(x + r, y + r, s(15), stroke, theme.accent_warm, 250);
@@ -1351,6 +1542,13 @@ fn paint_tabs_list(
                 let ch = tab.display_title().chars().find(|c| c.is_alphanumeric()).unwrap_or('K').to_ascii_uppercase().to_string();
                 draw_text_centered(hdc, assets.font_ui_bold, &ch, tr.bounds, if is_active { accent } else { theme.text_primary });
             }
+            // Sleeping crescent badge on collapsed vertical icon tiles
+            if tab.is_sleeping && !is_active && !tab.is_loading {
+                let mx = x + w - sf(7.0);
+                let my = y + h - sf(7.0);
+                canvas.fill_circle(mx, my, sf(5.8), theme.toolbar_bg, 245);
+                canvas.icon_theme(mx, my, sf(8.5), stroke * 0.8, theme.accent_secondary, 235, true);
+            }
             // Top-left circular close badge on hover (Firefox style)
             if is_hovered && tr.close.right > tr.close.left {
                 let ccx = center_x(&tr.close);
@@ -1367,8 +1565,11 @@ fn paint_tabs_list(
         // Firefox-style full-pill active & hover geometry for Horizontal, Safari, and Vertical Expanded tabs
         let radius = h * 0.5;
         if is_active {
-            canvas.fill_round_rect(x, y, w, h, radius, theme.tab_active_bg, 255);
-            canvas.stroke_gradient_round_rect(x + 0.75, y + 0.75, w - 1.5, h - 1.5, radius, 1.5, accent, theme.accent_warm, 255);
+            canvas.fill_round_rect(x, y, w, h, radius, theme.tab_active_bg, if is_dragged { 140 } else { 255 });
+            canvas.stroke_gradient_round_rect(x + 0.75, y + 0.75, w - 1.5, h - 1.5, radius, 1.5, accent, theme.accent_warm, if is_dragged { 170 } else { 255 });
+        } else if is_dragged {
+            canvas.fill_round_rect(x, y, w, h, radius, theme.tab_hover_bg, 140);
+            canvas.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, radius, 1.2, accent, 200);
         } else if is_hovered {
             canvas.fill_round_rect(x, y, w, h, radius, theme.tab_hover_bg, 235);
         }
@@ -1409,23 +1610,35 @@ fn paint_tabs_list(
             right_edge = brc.left - scale(4, layout.dpi);
         }
 
-        // Tab favicon / emblem / loading spinner
+        // Tab favicon / emblem / orbital loading spinner / sleeping crescent
         let fav_x = x + s(if is_vertical { 11 } else { 10 });
+        let fav_cx = fav_x + s(7);
+        let fav_cy = y + h * 0.5;
+        let is_sleeping_dim = tab.is_sleeping && !is_active && !tab.is_loading;
         if tab.is_loading {
-            canvas.stroke_arc(fav_x + s(7), y + h * 0.5, sf(5.5), load_phase, 250.0, stroke, accent, 255);
+            let orbit_r = sf(5.8);
+            canvas.stroke_circle(fav_cx, fav_cy, orbit_r, stroke * 0.7, theme.border, 150);
+            canvas.stroke_arc(fav_cx, fav_cy, orbit_r, load_phase, 210.0, stroke * 1.05, accent, 255);
+            let ang = load_phase.to_radians();
+            let dx = fav_cx + ang.cos() * orbit_r;
+            let dy = fav_cy + ang.sin() * orbit_r;
+            canvas.fill_radial_glow(dx, dy, sf(3.8), sf(3.8), accent, 115);
+            canvas.fill_circle(dx, dy, sf(1.6), theme.accent_warm, 255);
+        } else if is_sleeping_dim {
+            canvas.icon_theme(fav_cx, fav_cy, s(12), stroke * 0.9, theme.accent_secondary, 220, true);
         } else if is_newtab_url(&tab.url) {
             if let Some(img) = &assets.icon_small {
                 canvas.draw_image(img, fav_x, y + (h - s(15)) * 0.5, s(15), s(15));
             }
         } else if tab.url.starts_with("kryon://settings") {
-            canvas.icon_settings(fav_x + s(7), y + h * 0.5, s(12), stroke, accent, 240);
+            canvas.icon_settings(fav_cx, fav_cy, s(12), stroke, accent, 240);
         } else if tab.url.starts_with("kryon://extensions") {
-            canvas.icon_puzzle(fav_x + s(7), y + h * 0.5, s(12), stroke, accent, 240);
+            canvas.icon_puzzle(fav_cx, fav_cy, s(12), stroke, accent, 240);
         } else if let Some(img) = tab_favicons.get(&tab.id).or_else(|| crate::blocker::extract_host(&tab.url).and_then(|h| host_favicons.get(&h.to_ascii_lowercase()))) {
             let fsz = s(15);
             canvas.draw_image(img, fav_x, y + (h - fsz) * 0.5, fsz, fsz);
         } else {
-            canvas.fill_circle(fav_x + s(6), y + h * 0.5, sf(3.0), if tab.is_sleeping && !is_active { theme.text_muted } else { accent }, if is_active || tab.is_loading { 255 } else if tab.is_sleeping { 80 } else { 150 });
+            canvas.fill_circle(fav_x + s(6), fav_cy, sf(3.0), if tab.is_sleeping && !is_active { theme.text_muted } else { accent }, if is_active || tab.is_loading { 255 } else if tab.is_sleeping { 80 } else { 150 });
         }
 
         let inner_l = tr.bounds.left + scale(if is_vertical { 32 } else { 30 }, layout.dpi);
@@ -1440,7 +1653,14 @@ fn paint_tabs_list(
             } else {
                 tab.display_title()
             };
-            draw_text_ellipsis(hdc, if is_active { assets.font_ui_bold } else { assets.font_ui_sm }, tab_lbl, text_rc, if is_active || is_hovered { theme.text_primary } else { theme.text_muted });
+            let title_col = if is_sleeping_dim && !is_hovered {
+                theme.text_muted
+            } else if is_active || is_hovered {
+                theme.text_primary
+            } else {
+                theme.text_muted
+            };
+            draw_text_ellipsis(hdc, if is_active { assets.font_ui_bold } else { assets.font_ui_sm }, tab_lbl, text_rc, title_col);
         }
 
         if let Some(mr) = tr.mute {

@@ -93,6 +93,12 @@ pub struct SessionTab {
     pub url: String,
     pub title: String,
     pub is_pinned: bool,
+    #[serde(default)]
+    pub group_name: Option<String>,
+    #[serde(default)]
+    pub group_color: usize,
+    #[serde(default)]
+    pub group_collapsed: bool,
 }
 
 pub fn load_session(path: &Path) -> Vec<SessionTab> {
@@ -393,14 +399,257 @@ impl TabManager {
         id
     }
 
-    pub fn assign_group(&mut self, tab_index: usize, group_id: Option<u32>) {
-        if let Some(tab) = self.tabs.get_mut(tab_index) {
-            if !tab.is_pinned {
-                tab.group_id = group_id;
+    pub fn pinned_count(&self) -> usize {
+        self.tabs.iter().filter(|t| t.is_pinned).count()
+    }
+
+    pub fn group_tab_range(&self, group_id: u32) -> Option<(usize, usize)> {
+        let mut start = None;
+        let mut end = 0;
+        for (i, t) in self.tabs.iter().enumerate() {
+            if t.group_id == Some(group_id) {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                end = i + 1;
             }
         }
+        start.map(|s| (s, end))
+    }
+
+    pub fn assign_group(&mut self, tab_index: usize, group_id: Option<u32>) {
+        if tab_index >= self.tabs.len() || self.tabs[tab_index].is_pinned {
+            return;
+        }
+        let active_id = self.active().id;
+        let old_gid = self.tabs[tab_index].group_id;
+        if old_gid == group_id {
+            return;
+        }
+
+        let mut tab = self.tabs.remove(tab_index);
+        tab.group_id = group_id;
+        let pin_count = self.pinned_count();
+
+        let insert_idx = if let Some(gid) = group_id {
+            // Keep all member tabs of `gid` contiguous
+            self.tabs
+                .iter()
+                .rposition(|t| t.group_id == Some(gid))
+                .map(|last| last + 1)
+                .unwrap_or_else(|| tab_index.clamp(pin_count, self.tabs.len()))
+        } else if let Some(ogid) = old_gid {
+            // If removing a tab from the middle of a group, place it right after that group
+            if let Some(last) = self.tabs.iter().rposition(|t| t.group_id == Some(ogid)) {
+                let first = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.group_id == Some(ogid))
+                    .unwrap_or(last);
+                if tab_index > first && tab_index <= last {
+                    last + 1
+                } else {
+                    tab_index.clamp(pin_count, self.tabs.len())
+                }
+            } else {
+                tab_index.clamp(pin_count, self.tabs.len())
+            }
+        } else {
+            tab_index.clamp(pin_count, self.tabs.len())
+        };
+
+        self.tabs.insert(insert_idx.clamp(pin_count, self.tabs.len()), tab);
         self.groups
             .retain(|g| self.tabs.iter().any(|t| t.group_id == Some(g.id)));
+        self.active_index = self.find_index_by_id(active_id).unwrap_or(0);
+    }
+
+    pub fn rename_group(&mut self, group_id: u32, name: String) {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            g.name = clean.to_string();
+        }
+    }
+
+    pub fn set_group_color(&mut self, group_id: u32, color_idx: usize) {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            g.color_idx = color_idx % GROUP_COLORS.len();
+        }
+    }
+
+    pub fn ungroup(&mut self, group_id: u32) {
+        for t in &mut self.tabs {
+            if t.group_id == Some(group_id) {
+                t.group_id = None;
+            }
+        }
+        self.groups.retain(|g| g.id != group_id);
+    }
+
+    pub fn close_group_tabs(&mut self, group_id: u32) -> Vec<u64> {
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.group_id == Some(group_id))
+            .map(|t| t.id)
+            .collect();
+        for id in &ids {
+            if let Some(idx) = self.find_index_by_id(*id) {
+                self.close_tab(idx);
+            }
+        }
+        self.groups.retain(|g| g.id != group_id);
+        ids
+    }
+
+    pub fn new_tab_in_group(&mut self, group_id: u32, url: String) -> u64 {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            g.collapsed = false;
+        }
+        let id = self.new_tab(url, false);
+        if let Some(idx) = self.find_index_by_id(id) {
+            self.assign_group(idx, Some(group_id));
+        }
+        id
+    }
+
+    pub fn move_tab_to_group(&mut self, from_idx: usize, group_id: u32) -> bool {
+        if from_idx >= self.tabs.len() || self.tabs[from_idx].is_pinned {
+            return false;
+        }
+        if !self.groups.iter().any(|g| g.id == group_id) {
+            return false;
+        }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            g.collapsed = false;
+        }
+        self.assign_group(from_idx, Some(group_id));
+        true
+    }
+
+    /// Reorders tab `from_idx` to insertion slot `to_idx` (in original index coordinates).
+    /// Respects pinned/unpinned partition and keeps tab groups contiguous.
+    pub fn move_tab(
+        &mut self,
+        from_idx: usize,
+        to_idx: usize,
+        target_group: Option<Option<u32>>,
+    ) -> bool {
+        if from_idx >= self.tabs.len() {
+            return false;
+        }
+        let active_id = self.active().id;
+        let is_pinned = self.tabs[from_idx].is_pinned;
+        let pin_count = self.pinned_count();
+
+        let (min_idx, max_idx) = if is_pinned {
+            (0, pin_count)
+        } else {
+            (pin_count, self.tabs.len())
+        };
+
+        let mut tab = self.tabs.remove(from_idx);
+        let mut insert_at = if to_idx > from_idx {
+            to_idx.saturating_sub(1)
+        } else {
+            to_idx
+        };
+        let max_after = if is_pinned {
+            max_idx.saturating_sub(1)
+        } else {
+            self.tabs.len()
+        };
+        insert_at = insert_at.clamp(min_idx, max_after);
+
+        if !is_pinned {
+            if let Some(g_opt) = target_group {
+                if let Some(gid) = g_opt {
+                    if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+                        g.collapsed = false;
+                    }
+                }
+                tab.group_id = g_opt;
+            }
+            // Prevent splitting an unrelated group when inserting right between two of its tabs
+            if insert_at > min_idx && insert_at < self.tabs.len() {
+                let left_g = self.tabs[insert_at - 1].group_id;
+                let right_g = self.tabs[insert_at].group_id;
+                if left_g.is_some() && left_g == right_g && tab.group_id != left_g {
+                    let ogid = left_g.unwrap();
+                    if tab.group_id.is_none() && target_group.is_none() {
+                        tab.group_id = Some(ogid);
+                    } else if let Some(last) = self.tabs.iter().rposition(|t| t.group_id == Some(ogid)) {
+                        insert_at = last + 1;
+                    }
+                }
+            }
+        }
+
+        let changed = insert_at != from_idx || self.tabs.len() + 1 > from_idx;
+        self.tabs.insert(insert_at, tab);
+        self.groups
+            .retain(|g| self.tabs.iter().any(|t| t.group_id == Some(g.id)));
+        self.active_index = self.find_index_by_id(active_id).unwrap_or(0);
+        changed
+    }
+
+    /// Moves an entire tab group block to `target_insert_idx` without splitting any other group.
+    pub fn move_group(&mut self, group_id: u32, target_insert_idx: usize) -> bool {
+        let Some((orig_start, _orig_end)) = self.group_tab_range(group_id) else {
+            return false;
+        };
+        let active_id = self.active().id;
+        let pin_count = self.pinned_count();
+
+        let mut moved = Vec::new();
+        let mut remaining = Vec::with_capacity(self.tabs.len());
+        let mut removed_before = 0usize;
+        for (i, t) in self.tabs.drain(..).enumerate() {
+            if t.group_id == Some(group_id) {
+                if i < target_insert_idx {
+                    removed_before += 1;
+                }
+                moved.push(t);
+            } else {
+                remaining.push(t);
+            }
+        }
+
+        if moved.is_empty() {
+            self.tabs = remaining;
+            return false;
+        }
+
+        let mut insert_at = target_insert_idx
+            .saturating_sub(removed_before)
+            .clamp(pin_count, remaining.len());
+
+        // Snap outside another group's interior so groups stay intact
+        if insert_at > pin_count && insert_at < remaining.len() {
+            let left_g = remaining[insert_at - 1].group_id;
+            let right_g = remaining[insert_at].group_id;
+            if left_g.is_some() && left_g == right_g {
+                let ogid = left_g.unwrap();
+                if target_insert_idx < orig_start {
+                    if let Some(first) = remaining.iter().position(|t| t.group_id == Some(ogid)) {
+                        insert_at = first;
+                    }
+                } else if let Some(last) = remaining.iter().rposition(|t| t.group_id == Some(ogid)) {
+                    insert_at = last + 1;
+                }
+            }
+        }
+
+        let changed = insert_at != orig_start;
+        for (offset, t) in moved.into_iter().enumerate() {
+            remaining.insert(insert_at + offset, t);
+        }
+        self.tabs = remaining;
+        self.active_index = self.find_index_by_id(active_id).unwrap_or(0);
+        changed
     }
 
     pub fn find_or_create_group(&mut self, name: &str, color_idx: usize) -> u32 {
@@ -450,10 +699,16 @@ impl TabManager {
         self.tabs
             .iter()
             .filter(|t| !t.is_private)
-            .map(|t| SessionTab {
-                url: t.url.clone(),
-                title: t.title.clone(),
-                is_pinned: t.is_pinned,
+            .map(|t| {
+                let grp = t.group_id.and_then(|gid| self.group_by_id(gid));
+                SessionTab {
+                    url: t.url.clone(),
+                    title: t.title.clone(),
+                    is_pinned: t.is_pinned,
+                    group_name: grp.map(|g| g.name.clone()),
+                    group_color: grp.map(|g| g.color_idx).unwrap_or(0),
+                    group_collapsed: grp.map(|g| g.collapsed).unwrap_or(false),
+                }
             })
             .collect()
     }
@@ -463,11 +718,25 @@ impl TabManager {
             return;
         }
         self.tabs.clear();
+        self.groups.clear();
         for item in items {
             let id = self.new_tab(item.url.clone(), false);
             if let Some(t) = self.by_id_mut(id) {
                 t.title = item.title.clone();
                 t.is_pinned = item.is_pinned;
+            }
+            if !item.is_pinned {
+                if let Some(ref gname) = item.group_name {
+                    if !gname.trim().is_empty() {
+                        let gid = self.find_or_create_group(gname.trim(), item.group_color);
+                        if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) {
+                            g.collapsed = item.group_collapsed;
+                        }
+                        if let Some(idx) = self.find_index_by_id(id) {
+                            self.assign_group(idx, Some(gid));
+                        }
+                    }
+                }
             }
         }
         self.active_index = 0;
@@ -575,11 +844,17 @@ mod tests {
                 url: "https://one.test".to_string(),
                 title: "One".to_string(),
                 is_pinned: true,
+                group_name: None,
+                group_color: 0,
+                group_collapsed: false,
             },
             SessionTab {
                 url: "https://two.test".to_string(),
                 title: "Two".to_string(),
                 is_pinned: false,
+                group_name: None,
+                group_color: 0,
+                group_collapsed: false,
             },
         ];
 
@@ -616,5 +891,79 @@ mod tests {
         assert_eq!(step_zoom_pct(125, false), 120);
         assert_eq!(step_zoom_pct(30, false), 25);
         assert_eq!(step_zoom_pct(25, false), 25);
+    }
+
+    #[test]
+    fn assign_group_keeps_group_tabs_contiguous() {
+        let mut mgr = TabManager::new(Some("https://a.test".to_string()));
+        let a = mgr.tabs()[0].id;
+        let b = mgr.new_tab("https://b.test".to_string(), false);
+        let c = mgr.new_tab("https://c.test".to_string(), false);
+        let gid = mgr.create_group("Work".to_string(), 0);
+        mgr.assign_group(0, Some(gid)); // a -> Work
+        mgr.assign_group(2, Some(gid)); // c -> Work (must move next to a)
+        assert_eq!(mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(), vec![a, c, b]);
+        assert_eq!(mgr.group_tab_range(gid), Some((0, 2)));
+    }
+
+    #[test]
+    fn move_tab_reorders_and_updates_group_membership() {
+        let mut mgr = TabManager::new(Some("https://a.test".to_string()));
+        let a = mgr.tabs()[0].id;
+        let b = mgr.new_tab("https://b.test".to_string(), false);
+        let c = mgr.new_tab("https://c.test".to_string(), false);
+        let gid = mgr.create_group("Dev".to_string(), 1);
+        mgr.assign_group(0, Some(gid));
+        mgr.move_tab(2, 0, Some(Some(gid))); // drag c before a into Dev
+        assert_eq!(mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(), vec![c, a, b]);
+        assert_eq!(mgr.tabs()[0].group_id, Some(gid));
+        assert_eq!(mgr.tabs()[2].group_id, None);
+    }
+
+    #[test]
+    fn move_group_moves_entire_block_without_splitting_other_groups() {
+        let mut mgr = TabManager::new(Some("https://a.test".to_string()));
+        let a = mgr.tabs()[0].id;
+        let b = mgr.new_tab("https://b.test".to_string(), false);
+        let c = mgr.new_tab("https://c.test".to_string(), false);
+        let d = mgr.new_tab("https://d.test".to_string(), false);
+        let g1 = mgr.create_group("G1".to_string(), 0);
+        let g2 = mgr.create_group("G2".to_string(), 2);
+        mgr.assign_group(0, Some(g1));
+        mgr.assign_group(1, Some(g1));
+        mgr.assign_group(2, Some(g2));
+        mgr.assign_group(3, Some(g2));
+        // Move G1 after G2 (even targeting middle index 3 of G2)
+        assert!(mgr.move_group(g1, 3));
+        assert_eq!(mgr.tabs().iter().map(|t| t.id).collect::<Vec<_>>(), vec![c, d, a, b]);
+        assert_eq!(mgr.group_tab_range(g2), Some((0, 2)));
+        assert_eq!(mgr.group_tab_range(g1), Some((2, 4)));
+    }
+
+    #[test]
+    fn group_rename_recolor_ungroup_close_and_session_round_trip() {
+        let mut mgr = TabManager::new(Some("https://a.test".to_string()));
+        let gid = mgr.create_group("Old".to_string(), 0);
+        mgr.assign_group(0, Some(gid));
+        let _ = mgr.new_tab_in_group(gid, "https://b.test".to_string());
+        mgr.rename_group(gid, "Renamed".to_string());
+        mgr.set_group_color(gid, 3);
+        mgr.toggle_group_collapse(gid);
+
+        let exported = mgr.export_session();
+        let mut restored = TabManager::new(None);
+        restored.restore_session(&exported);
+        assert_eq!(restored.groups().len(), 1);
+        assert_eq!(restored.groups()[0].name, "Renamed");
+        assert_eq!(restored.groups()[0].color_idx, 3);
+        assert!(restored.groups()[0].collapsed);
+
+        let closed = restored.close_group_tabs(restored.groups()[0].id);
+        assert_eq!(closed.len(), 2);
+        assert_eq!(restored.len(), 1); // always keeps a fallback tab
+
+        mgr.ungroup(gid);
+        assert!(mgr.groups().is_empty());
+        assert!(mgr.tabs().iter().all(|t| t.group_id.is_none()));
     }
 }

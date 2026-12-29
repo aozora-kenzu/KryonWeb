@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-const DEFAULT_BLOCKED_DOMAINS: &[&str] = &[
+pub(crate) const DEFAULT_BLOCKED_DOMAINS: &[&str] = &[
     // Google Ads & Analytics
     "doubleclick.net",
     "googlesyndication.com",
@@ -188,7 +188,7 @@ const DEFAULT_BLOCKED_DOMAINS: &[&str] = &[
     "s.youtube.com",
 ];
 
-const DEFAULT_BLOCKED_PATTERNS: &[&str] = &[
+pub(crate) const DEFAULT_BLOCKED_PATTERNS: &[&str] = &[
     "/pagead/",
     "/api/stats/ads",
     "/ptracking?",
@@ -210,6 +210,10 @@ pub struct Blocker {
     blocked_domains: HashSet<String>,
     exception_domains: HashSet<String>,
     blocked_patterns: Vec<String>,
+    site_hide: HashMap<String, Vec<String>>,
+    site_show: HashMap<String, Vec<String>>,
+    dnr_rule_count: usize,
+    cosmetic_count: usize,
 }
 
 impl Blocker {
@@ -227,6 +231,108 @@ impl Blocker {
             blocked_domains,
             exception_domains: HashSet::new(),
             blocked_patterns,
+            site_hide: HashMap::new(),
+            site_show: HashMap::new(),
+            dnr_rule_count: 0,
+            cosmetic_count: 0,
+        }
+    }
+
+    pub fn reload_from_shield(&mut self, shield_dir: &Path, custom_filters_path: &Path) {
+        self.blocked_domains = DEFAULT_BLOCKED_DOMAINS
+            .iter()
+            .map(|d| d.to_ascii_lowercase())
+            .collect();
+        self.blocked_patterns = DEFAULT_BLOCKED_PATTERNS
+            .iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+        self.exception_domains.clear();
+        self.site_hide.clear();
+        self.site_show.clear();
+        self.dnr_rule_count = 0;
+        self.cosmetic_count = 0;
+
+        if let Ok(hosts_txt) = fs::read_to_string(shield_dir.join("hosts.txt")) {
+            for line in hosts_txt.lines() {
+                let h = line.trim().to_ascii_lowercase();
+                if !h.is_empty() && h.contains('.') {
+                    self.blocked_domains.insert(h);
+                }
+            }
+        }
+
+        if let Ok(sites_txt) = fs::read_to_string(shield_dir.join("sites.txt")) {
+            for line in sites_txt.lines() {
+                let mut parts = line.splitn(3, '\t');
+                let Some(dom_raw) = parts.next() else { continue };
+                let dom = dom_raw.trim().to_ascii_lowercase();
+                if dom.is_empty() {
+                    continue;
+                }
+                let hide_raw = parts.next().unwrap_or("");
+                let show_raw = parts.next().unwrap_or("");
+                let hide_list: Vec<String> = hide_raw
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !hide_list.is_empty() {
+                    self.site_hide.insert(dom.clone(), hide_list);
+                }
+                let show_list: Vec<String> = show_raw
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !show_list.is_empty() {
+                    self.site_show.insert(dom, show_list);
+                }
+            }
+        }
+
+        if let Some(meta) = crate::filter_compiler::load_shield_meta(shield_dir) {
+            self.dnr_rule_count = meta.dnr_rules;
+            self.cosmetic_count = meta.cosmetic_generic + meta.cosmetic_sites;
+        }
+
+        let _ = self.load_custom_rules_from_file(custom_filters_path);
+    }
+
+    pub fn site_cosmetic_css(&self, url: &str) -> Option<String> {
+        if !self.enabled || self.site_hide.is_empty() {
+            return None;
+        }
+        let host = extract_host(url)?.to_ascii_lowercase();
+        let mut hide_set: Vec<String> = Vec::new();
+        let mut seen_hide: HashSet<String> = HashSet::new();
+        let mut show_set: HashSet<String> = HashSet::new();
+
+        let mut slice = host.as_str();
+        loop {
+            if let Some(shows) = self.site_show.get(slice) {
+                for s in shows {
+                    show_set.insert(s.clone());
+                }
+            }
+            if let Some(hides) = self.site_hide.get(slice) {
+                for h in hides {
+                    if seen_hide.insert(h.clone()) {
+                        hide_set.push(h.clone());
+                    }
+                }
+            }
+            match slice.find('.') {
+                Some(dot_idx) => slice = &slice[dot_idx + 1..],
+                None => break,
+            }
+        }
+
+        hide_set.retain(|sel| !show_set.contains(sel));
+        if hide_set.is_empty() {
+            None
+        } else {
+            Some(format!("{} {{ display: none !important; }}", hide_set.join(", ")))
         }
     }
 
@@ -293,7 +399,11 @@ impl Blocker {
     }
 
     pub fn rule_count(&self) -> usize {
-        self.blocked_domains.len() + self.blocked_patterns.len()
+        if self.dnr_rule_count > 0 {
+            self.dnr_rule_count + self.cosmetic_count
+        } else {
+            self.blocked_domains.len() + self.blocked_patterns.len()
+        }
     }
 }
 
@@ -406,5 +516,35 @@ mod tests {
     fn respects_disabled_state() {
         let blocker = Blocker::new(false);
         assert!(!blocker.should_block("https://doubleclick.net/pixel"));
+    }
+
+    #[test]
+    fn loads_hosts_and_site_cosmetic_css_from_shield_dir() {
+        let tmp = std::env::temp_dir().join(format!("kryonweb_blocker_shield_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("hosts.txt"), "shield-blocked.test\n").unwrap();
+        fs::write(
+            tmp.join("sites.txt"),
+            "example.com\t.ad-banner,.keep-me\t.keep-me\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("meta.json"),
+            r#"{"updated_epoch":1,"dnr_rules":12,"host_count":1,"cosmetic_generic":10,"cosmetic_sites":1,"has_easylist":true,"has_easyprivacy":true}"#,
+        )
+        .unwrap();
+
+        let mut blocker = Blocker::new(true);
+        blocker.reload_from_shield(&tmp, &tmp.join("filters.txt"));
+        assert!(blocker.should_block("https://sub.shield-blocked.test/ad.js"));
+        assert_eq!(blocker.rule_count(), 23);
+        let css = blocker
+            .site_cosmetic_css("https://www.example.com/article")
+            .expect("site css");
+        assert!(css.contains(".ad-banner"));
+        assert!(!css.contains(".keep-me"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
