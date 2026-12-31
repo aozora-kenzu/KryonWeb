@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2027-01-01
+WebView2 Invalid-State Recovery and Download Pause/Resume/Cancel Fix
+
+### Fixed
+- **WebView2 `0x8007139F` (`ERROR_INVALID_STATE`) Tab Creation Error (`src/engine.rs`, `src/app.rs`):** Added `ICoreWebView2Environment5::add_BrowserProcessExited` handling, `reset_env`/`reset_all_envs`, and one-time automatic environment recovery when `CreateCoreWebView2Controller` fails with `0x8007139F`. Updated `ClearAllSiteData` to reset WebView2 environments before deleting `data/webview2/default`, and cleared pending `creating` entries inside `close_all()`.
+- **Download Resume and Cancel After Pause (`src/engine.rs`, `src/app.rs`):** Kept paused `ICoreWebView2DownloadOperation` handles alive in `StateChangedEventHandler` when `InterruptReason` is `USER_PAUSED` (or resumable) instead of removing them on any `INTERRUPTED` state. Cloned handles before calling `Pause`/`Resume`/`Cancel` to prevent re-entrant borrow panics, emitted immediate download state updates, and handled stale paused downloads from prior sessions cleanly.
+
 ## [2.0.0] - 2026-12-31
 Built-in WireGuard VPN and Toolbar Icon Polish
 

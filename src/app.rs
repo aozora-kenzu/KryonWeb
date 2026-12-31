@@ -3096,7 +3096,7 @@ impl App {
             PageAction::ClearAllSiteData => {
                 self.history.clear();
                 let _ = self.history.save(&self.storage.history_path());
-                self.engine.close_all();
+                self.engine.reset_all_envs();
                 let _ = fs::remove_dir_all(self.storage.webview_default_dir());
                 self.show_notice(tr(self.lang, "toast_cleared_data"));
             }
@@ -3970,6 +3970,20 @@ impl App {
                     need_paint = true;
                 }
                 WebViewEvent::EnvFailed { message, .. } => self.show_notice(&message),
+                WebViewEvent::BrowserProcessExited { is_private } => {
+                    self.engine.reset_env(is_private);
+                }
+                WebViewEvent::ControllerInvalidState {
+                    is_private,
+                    tab_id,
+                    url,
+                    bounds,
+                    message,
+                } => {
+                    if !self.engine.try_recover_invalid_state(is_private, tab_id, &url, bounds) {
+                        self.show_notice(&message);
+                    }
+                }
                 WebViewEvent::NavigationStarting { tab_id, url } => {
                     let act = tab_id == self.tabs.active().id;
                     let origin_changed = self.tabs.tabs().iter().find(|t| t.id == tab_id)
@@ -4373,8 +4387,8 @@ impl App {
                     let _ = self.downloads.save(&self.storage.downloads_path());
                     self.sync_dl_pill_layout();
                     self.invalidate();
-                } else {
-                    self.engine.resume_download(id);
+                } else if !self.engine.resume_download(id) {
+                    self.show_toast("Download session expired. Use Retry to restart.", ToastKind::Warning);
                 }
             }
             PanelAction::CancelDownload(id) => {
@@ -4386,8 +4400,13 @@ impl App {
                     let _ = self.downloads.save(&self.storage.downloads_path());
                     self.sync_dl_pill_layout();
                     self.invalidate();
-                } else {
-                    self.engine.cancel_download(id);
+                } else if !self.engine.cancel_download(id) {
+                    if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == id) {
+                        item.state = crate::downloads::DownloadState::Canceled;
+                    }
+                    let _ = self.downloads.save(&self.storage.downloads_path());
+                    self.sync_dl_pill_layout();
+                    self.invalidate();
                 }
             }
             PanelAction::RetryDownload(id) => {

@@ -11,7 +11,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2AcceleratorKeyPressedEventHandler, ICoreWebView2BrowserExtension,
     ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Deferral,
     ICoreWebView2DownloadOperation, ICoreWebView2DownloadStartingEventArgs,
-    ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2Environment, ICoreWebView2Environment5, ICoreWebView2Environment10,
+    ICoreWebView2EnvironmentOptions,
     ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2Profile7,
     ICoreWebView2WebResourceRequestedEventHandler, ICoreWebView2_11, ICoreWebView2_13,
     ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
@@ -30,6 +31,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
+    BrowserProcessExitedEventHandler,
     BytesReceivedChangedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
     CapturePreviewCompletedHandler, ContextMenuRequestedEventHandler,
     CoreWebView2EnvironmentOptions,
@@ -80,6 +82,16 @@ pub enum WebViewEvent {
     EnvFailed {
         #[allow(dead_code)]
         is_private: bool,
+        message: String,
+    },
+    BrowserProcessExited {
+        is_private: bool,
+    },
+    ControllerInvalidState {
+        is_private: bool,
+        tab_id: u64,
+        url: String,
+        bounds: RECT,
         message: String,
     },
     NavigationStarting {
@@ -587,6 +599,7 @@ pub struct WebViewManager {
     env_private: Rc<RefCell<Option<ICoreWebView2Environment>>>,
     env_normal_init: bool,
     env_private_init: bool,
+    env_recovery_attempted: [bool; 2],
     controllers: Rc<RefCell<HashMap<u64, TabController>>>,
     ext_popup_controller: Rc<RefCell<Option<(ICoreWebView2Controller, ICoreWebView2)>>>,
     ext_popup_creating: Rc<RefCell<bool>>,
@@ -643,6 +656,7 @@ impl WebViewManager {
             env_private: Rc::new(RefCell::new(None)),
             env_normal_init: false,
             env_private_init: false,
+            env_recovery_attempted: [false, false],
             controllers: Rc::new(RefCell::new(HashMap::new())),
             ext_popup_controller: Rc::new(RefCell::new(None)),
             ext_popup_creating: Rc::new(RefCell::new(false)),
@@ -1408,27 +1422,42 @@ impl WebViewManager {
         }
     }
 
-    pub fn pause_download(&self, id: u64) {
-        if let Some(op) = self.downloads.borrow().get(&id) {
+    pub fn pause_download(&self, id: u64) -> bool {
+        let op = self.downloads.borrow().get(&id).cloned();
+        if let Some(op) = op {
             unsafe {
                 let _ = op.Pause();
             }
+            emit_download_update(self.hwnd, id, &op, &self.events);
+            true
+        } else {
+            false
         }
     }
 
-    pub fn resume_download(&self, id: u64) {
-        if let Some(op) = self.downloads.borrow().get(&id) {
+    pub fn resume_download(&self, id: u64) -> bool {
+        let op = self.downloads.borrow().get(&id).cloned();
+        if let Some(op) = op {
             unsafe {
                 let _ = op.Resume();
             }
+            emit_download_update(self.hwnd, id, &op, &self.events);
+            true
+        } else {
+            false
         }
     }
 
-    pub fn cancel_download(&self, id: u64) {
-        if let Some(op) = self.downloads.borrow().get(&id) {
+    pub fn cancel_download(&self, id: u64) -> bool {
+        let op = self.downloads.borrow().get(&id).cloned();
+        if let Some(op) = op {
             unsafe {
                 let _ = op.Cancel();
             }
+            emit_download_update(self.hwnd, id, &op, &self.events);
+            true
+        } else {
+            false
         }
     }
 
@@ -1545,6 +1574,7 @@ impl WebViewManager {
     pub fn close_all(&mut self) {
         self.close_extension_popup();
         self.pending.borrow_mut().clear();
+        self.creating.borrow_mut().clear();
         self.downloads.borrow_mut().clear();
         self.counted_ad_urls.borrow_mut().clear();
         self.mem_cache.borrow_mut().0 = None;
@@ -1559,6 +1589,76 @@ impl WebViewManager {
                 let _ = tc.controller.Close();
             }
         }
+    }
+
+    pub fn reset_env(&mut self, is_private: bool) {
+        if !is_private {
+            self.close_extension_popup();
+            *self.ext_sync.borrow_mut() = ExtSyncState::NotStarted;
+            *self.loaded_extensions.borrow_mut() = HashMap::new();
+            *self.shield_extension.borrow_mut() = None;
+            self.env_normal_init = false;
+            *self.env_normal.borrow_mut() = None;
+        } else {
+            self.env_private_init = false;
+            *self.env_private.borrow_mut() = None;
+        }
+        let ids_to_remove: Vec<u64> = self
+            .controllers
+            .borrow()
+            .iter()
+            .filter(|(_, tc)| tc.is_private == is_private)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids_to_remove {
+            self.creating.borrow_mut().remove(&id);
+            if *self.active_visible_tab.borrow() == Some(id) {
+                *self.active_visible_tab.borrow_mut() = None;
+            }
+            if let Some(tc) = self.controllers.borrow_mut().remove(&id) {
+                unsafe {
+                    let _ = tc.controller.Close();
+                }
+            }
+        }
+        self.mem_cache.borrow_mut().0 = None;
+    }
+
+    pub fn reset_all_envs(&mut self) {
+        self.close_all();
+        self.env_normal_init = false;
+        self.env_private_init = false;
+        self.env_recovery_attempted = [false, false];
+        *self.env_normal.borrow_mut() = None;
+        *self.env_private.borrow_mut() = None;
+        *self.ext_sync.borrow_mut() = ExtSyncState::NotStarted;
+        *self.loaded_extensions.borrow_mut() = HashMap::new();
+        *self.shield_extension.borrow_mut() = None;
+    }
+
+    pub fn try_recover_invalid_state(
+        &mut self,
+        is_private: bool,
+        tab_id: u64,
+        url: &str,
+        bounds: RECT,
+    ) -> bool {
+        let slot = usize::from(is_private);
+        if self.env_recovery_attempted[slot] {
+            return false;
+        }
+        self.env_recovery_attempted[slot] = true;
+        self.reset_env(is_private);
+        self.pending.borrow_mut().insert(
+            tab_id,
+            PendingNav {
+                url: url.to_string(),
+                is_private,
+                bounds,
+            },
+        );
+        self.ensure_env(is_private);
+        true
     }
 
     pub fn open_extension_popup(&mut self, popup_hwnd: HWND, url: &str, bounds: RECT) {
@@ -1896,6 +1996,23 @@ impl WebViewManager {
                     return Ok(());
                 }
                 if let Some(env) = env_opt {
+                    if let Ok(env5) = env.cast::<ICoreWebView2Environment5>() {
+                        let ev_exit = Rc::clone(&events);
+                        let exit_handler = BrowserProcessExitedEventHandler::create(Box::new(
+                            move |_sender, _args| {
+                                push_event(
+                                    &ev_exit,
+                                    hwnd,
+                                    WebViewEvent::BrowserProcessExited { is_private },
+                                );
+                                Ok(())
+                            },
+                        ));
+                        let mut token = 0i64;
+                        unsafe {
+                            let _ = env5.add_BrowserProcessExited(&exit_handler, &mut token);
+                        }
+                    }
                     *env_slot.borrow_mut() = Some(env);
                     push_event(&events, hwnd, WebViewEvent::EnvReady { is_private });
                 } else {
@@ -1992,14 +2109,29 @@ impl WebViewManager {
                 }
 
                 if let Err(err) = hr {
-                    push_event(
-                        &events,
-                        hwnd,
-                        WebViewEvent::EnvFailed {
-                            is_private,
-                            message: format!("Failed to create WebView2 tab: {err}"),
-                        },
-                    );
+                    let message = format!("Failed to create WebView2 tab: {err}");
+                    if err.code().0 as u32 == 0x8007139F {
+                        push_event(
+                            &events,
+                            hwnd,
+                            WebViewEvent::ControllerInvalidState {
+                                is_private,
+                                tab_id,
+                                url: initial_url,
+                                bounds,
+                                message,
+                            },
+                        );
+                    } else {
+                        push_event(
+                            &events,
+                            hwnd,
+                            WebViewEvent::EnvFailed {
+                                is_private,
+                                message,
+                            },
+                        );
+                    }
                     return Ok(());
                 }
 
@@ -3761,11 +3893,23 @@ unsafe fn attach_download_operation(
         if let Some(op_s) = s {
             emit_download_update(hwnd, dl_id, &op_s, &ev_state);
             let mut st = COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
-            if op_s.State(&mut st).is_ok()
-                && (st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
-                    || st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED)
-            {
-                dls_cleanup.borrow_mut().remove(&dl_id);
+            if op_s.State(&mut st).is_ok() {
+                let remove = if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                    true
+                } else if st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                    let mut reason = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+                    let _ = op_s.InterruptReason(&mut reason);
+                    let mut can_resume = windows::core::BOOL(0);
+                    let _ = op_s.CanResume(&mut can_resume);
+                    reason == webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED
+                        || (reason != webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED
+                            && !can_resume.as_bool())
+                } else {
+                    false
+                };
+                if remove {
+                    dls_cleanup.borrow_mut().remove(&dl_id);
+                }
             }
         }
         Ok(())
