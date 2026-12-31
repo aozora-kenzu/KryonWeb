@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.4] - 2027-01-01
+Fix Stale VPN Proxy Port Self-Detection
+
+### Fixed
+- **`ERR_PROXY_CONNECTION_FAILED` on Startup (`src/app.rs`):** Avoided calling `is_instance_running()` after `CreateWindowExW` (which previously detected the browser's own window and reused a dead port from `data/webview2/default/vpn-proxy.port`). Switched reuse check to `is_webapp || is_secondary_window` and added a `120 ms` loopback reachability check before reusing a saved proxy port.
+
 ## [2.0.3] - 2027-01-01
 Taskbar WebApp Profile Sharing and Multi-Window VPN Proxy Fix
 

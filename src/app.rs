@@ -607,12 +607,19 @@ impl App {
         let mut engine_cfg = EngineConfig::from_app(&config, startup_exts);
         engine_cfg.disabled_extension_ids = disabled_ext_ids;
         let port_path = storage.webview_vpn_port_path();
-        let main_already_running = crate::instance::is_instance_running(&storage.root);
-        let shared_proxy_port = if main_already_running {
+        let reuse_existing_port = is_webapp || is_secondary_window;
+        let shared_proxy_port = if reuse_existing_port {
             fs::read_to_string(&port_path)
                 .ok()
                 .and_then(|s| s.trim().parse::<u16>().ok())
-                .filter(|&p| p != 0)
+                .filter(|&p| {
+                    p != 0
+                        && std::net::TcpStream::connect_timeout(
+                            &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, p)),
+                            std::time::Duration::from_millis(120),
+                        )
+                        .is_ok()
+                })
         } else {
             None
         };
