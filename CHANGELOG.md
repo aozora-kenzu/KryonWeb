@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.3] - 2027-01-01
+Taskbar WebApp Profile Sharing and Multi-Window VPN Proxy Fix
+
+### Fixed
+- **WebApp `0x8007139F` Error & Shared Login/Profile (`src/config.rs`, `src/app.rs`):** Persisted the owning browser process's local VPN proxy port in `data/webview2/default/vpn-proxy.port` (scoped per `storage.root` so separate browser profiles remain completely isolated). Secondary windows and taskbar WebApps reuse the active instance's proxy port when joining the shared WebView2 profile, preventing `ERROR_INVALID_STATE` (`0x8007139F`) while preserving signed-in cookies and sessions (e.g., YouTube WebApp).
+
 ## [2.0.2] - 2027-01-01
 Segmented Fast Downloads, Category Folders, Screenshot Tools, and QR Scanner
 

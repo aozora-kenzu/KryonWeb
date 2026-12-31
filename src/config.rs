@@ -238,6 +238,7 @@ impl Storage {
     pub fn shield_dir(&self) -> PathBuf { self.root.join("shield") }
     pub fn shield_raw_dir(&self) -> PathBuf { self.root.join("shield").join("raw") }
     pub fn webview_default_dir(&self) -> PathBuf { self.root.join("webview2").join("default") }
+    pub fn webview_vpn_port_path(&self) -> PathBuf { self.webview_default_dir().join("vpn-proxy.port") }
     pub fn webview_private_dir(&self) -> PathBuf {
         self.root
             .join("webview2")

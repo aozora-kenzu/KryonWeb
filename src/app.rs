@@ -606,7 +606,24 @@ impl App {
         let last_vpn_status = vpn.status();
         let mut engine_cfg = EngineConfig::from_app(&config, startup_exts);
         engine_cfg.disabled_extension_ids = disabled_ext_ids;
-        engine_cfg.vpn_proxy_port = vpn.proxy_port();
+        let port_path = storage.webview_vpn_port_path();
+        let main_already_running = crate::instance::is_instance_running(&storage.root);
+        let shared_proxy_port = if main_already_running {
+            fs::read_to_string(&port_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .filter(|&p| p != 0)
+        } else {
+            None
+        };
+        engine_cfg.vpn_proxy_port = shared_proxy_port.or_else(|| {
+            let p = vpn.proxy_port();
+            if let Some(port) = p {
+                let _ = fs::create_dir_all(storage.webview_default_dir());
+                let _ = fs::write(&port_path, port.to_string());
+            }
+            p
+        });
         let mut engine = WebViewManager::new(hwnd, storage.clone(), engine_cfg);
         engine.set_next_download_id(max_browser_dl_id.saturating_add(1).max(1));
         let shortcuts = ShortcutMap::from_overrides(&config.custom_shortcuts);
