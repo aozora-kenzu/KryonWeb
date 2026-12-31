@@ -1525,11 +1525,12 @@ impl WebViewManager {
         if *self.active_visible_tab.borrow() == Some(tab_id) {
             *self.active_visible_tab.borrow_mut() = None;
         }
-        if let Some(tc) = self.controllers.borrow_mut().remove(&tab_id) {
+        let removed = self.controllers.borrow_mut().remove(&tab_id);
+        if let Some(tc) = removed {
+            self.mem_cache.borrow_mut().0 = None;
             unsafe {
                 let _ = tc.controller.Close();
             }
-            self.mem_cache.borrow_mut().0 = None;
         }
     }
 

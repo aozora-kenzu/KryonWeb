@@ -2,7 +2,7 @@
   <img src="assets/logo.png" width="96" alt="KryonWeb Icon" />
 </p>
 
-<h1 align="center">KryonWeb v1 (v1.0.3)</h1>
+<h1 align="center">KryonWeb v1 (v1.0.4)</h1>
 
 <p align="center">
   Fast, lightweight, privacy-focused Windows desktop web browser built with Rust, Win32/GDI+, and Microsoft Edge WebView2.
@@ -71,7 +71,7 @@
 
 ## Portable & Installer Setup
 
-- **Portable Mode (default):** Download `KryonWeb.exe` (or extract `KryonWeb-v1.0.3-win-x64-portable.zip`) into any writable folder and run it directly:
+- **Portable Mode (default):** Download `KryonWeb.exe` (or extract `KryonWeb-v1.0.4-win-x64-portable.zip`) into any writable folder and run it directly:
 
 ```text
 KryonWeb/
@@ -114,7 +114,7 @@ build.bat --no-pause
 This runs the full workspace unit test suite (`cargo test --workspace`) and outputs:
 - `dist\win-x64\KryonWeb.exe` + `KryonWeb.exe.sha256`
 - `dist\win-x64\KryonWeb-Setup.exe` + `KryonWeb-Setup.exe.sha256`
-- `dist\win-x64\KryonWeb-v1.0.3-win-x64-portable.zip` + `KryonWeb-v1.0.3-win-x64-portable.zip.sha256`
+- `dist\win-x64\KryonWeb-v1.0.4-win-x64-portable.zip` + `KryonWeb-v1.0.4-win-x64-portable.zip.sha256`
 
 ## Solution Architecture
 

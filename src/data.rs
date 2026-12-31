@@ -219,6 +219,222 @@ impl BookmarkStore {
         }
     }
 
+    pub fn move_bookmark_to_folder(&mut self, index: usize, folder: &str) -> bool {
+        let Some(bm) = self.items.get_mut(index) else {
+            return false;
+        };
+        let norm = normalize_folder_path(folder);
+        if bm.folder.eq_ignore_ascii_case(&norm) && bm.folder == norm {
+            return false;
+        }
+        bm.folder = norm;
+        true
+    }
+
+    /// Reorder a top-level bookmarks-bar entry (`Bookmark` or `Folder`) so it appears
+    /// immediately before `insert_before`, or at the end when `insert_before` is `None`.
+    pub fn reorder_top_entry(
+        &mut self,
+        src: &BookmarkBarEntry,
+        insert_before: Option<&BookmarkBarEntry>,
+    ) -> bool {
+        fn top_folder(bm: &Bookmark) -> Option<&str> {
+            let f = bm.folder.trim();
+            if f.is_empty() {
+                None
+            } else {
+                f.split('/').next().map(str::trim).filter(|s| !s.is_empty())
+            }
+        }
+        let matches_entry = |i: usize, bm: &Bookmark, entry: &BookmarkBarEntry| -> bool {
+            match entry {
+                BookmarkBarEntry::Bookmark(idx) => i == *idx && top_folder(bm).is_none(),
+                BookmarkBarEntry::Folder(name) => {
+                    top_folder(bm).is_some_and(|t| t.eq_ignore_ascii_case(name))
+                }
+            }
+        };
+        if let Some(target) = insert_before {
+            match (src, target) {
+                (BookmarkBarEntry::Bookmark(a), BookmarkBarEntry::Bookmark(b)) if a == b => {
+                    return false;
+                }
+                (BookmarkBarEntry::Folder(a), BookmarkBarEntry::Folder(b))
+                    if a.eq_ignore_ascii_case(b) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
+        let orig_order: Vec<usize> = (0..self.items.len()).collect();
+        let tagged: Vec<(usize, Bookmark)> = self.items.drain(..).enumerate().collect();
+        let mut moving = Vec::new();
+        let mut remaining = Vec::new();
+        for item in tagged {
+            if matches_entry(item.0, &item.1, src) {
+                moving.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        if moving.is_empty() {
+            self.items = remaining.into_iter().map(|(_, b)| b).collect();
+            return false;
+        }
+
+        let insert_pos = match insert_before {
+            Some(BookmarkBarEntry::Bookmark(target_idx)) => remaining
+                .iter()
+                .position(|(i, bm)| *i == *target_idx && top_folder(bm).is_none())
+                .unwrap_or(remaining.len()),
+            Some(BookmarkBarEntry::Folder(target_name)) => remaining
+                .iter()
+                .position(|(_, bm)| {
+                    top_folder(bm).is_some_and(|t| t.eq_ignore_ascii_case(target_name))
+                })
+                .unwrap_or(remaining.len()),
+            None => remaining.len(),
+        };
+
+        let mut merged = Vec::with_capacity(remaining.len() + moving.len());
+        merged.extend(remaining.drain(..insert_pos));
+        merged.extend(moving);
+        merged.extend(remaining);
+
+        let changed = merged
+            .iter()
+            .map(|(i, _)| *i)
+            .ne(orig_order.iter().copied());
+        self.items = merged.into_iter().map(|(_, b)| b).collect();
+        changed
+    }
+
+    /// Reorder a direct bookmark within `folder_path` so it appears immediately before
+    /// `insert_before_url`, or at the end of that folder's direct bookmarks when `None`.
+    pub fn reorder_bookmark_in_folder(
+        &mut self,
+        folder_path: &str,
+        src_url: &str,
+        insert_before_url: Option<&str>,
+    ) -> bool {
+        let norm = normalize_folder_path(folder_path);
+        let matches_folder = |bm: &Bookmark| normalize_folder_path(&bm.folder).eq_ignore_ascii_case(&norm);
+        if let Some(target_url) = insert_before_url {
+            if src_url.eq_ignore_ascii_case(target_url) {
+                return false;
+            }
+        }
+        let orig_order: Vec<usize> = (0..self.items.len()).collect();
+        let Some(src_pos) = self
+            .items
+            .iter()
+            .position(|bm| matches_folder(bm) && bm.url.eq_ignore_ascii_case(src_url))
+        else {
+            return false;
+        };
+        let mut tagged: Vec<(usize, Bookmark)> = self.items.drain(..).enumerate().collect();
+        let moving = tagged.remove(src_pos);
+        let insert_pos = match insert_before_url {
+            Some(target_url) => tagged
+                .iter()
+                .position(|(_, bm)| matches_folder(bm) && bm.url.eq_ignore_ascii_case(target_url))
+                .unwrap_or(tagged.len()),
+            None => tagged
+                .iter()
+                .rposition(|(_, bm)| matches_folder(bm))
+                .map(|p| p + 1)
+                .unwrap_or(tagged.len()),
+        };
+        tagged.insert(insert_pos, moving);
+        let changed = tagged
+            .iter()
+            .map(|(i, _)| *i)
+            .ne(orig_order.iter().copied());
+        self.items = tagged.into_iter().map(|(_, b)| b).collect();
+        changed
+    }
+
+    /// Reorder an immediate subfolder inside `parent_folder` so all bookmarks under
+    /// `src_subfolder_path` appear immediately before `insert_before_subfolder_path`,
+    /// or after the last sibling subfolder when `None`.
+    pub fn reorder_subfolder_in_folder(
+        &mut self,
+        parent_folder: &str,
+        src_subfolder_path: &str,
+        insert_before_subfolder_path: Option<&str>,
+    ) -> bool {
+        let src_norm = normalize_folder_path(src_subfolder_path);
+        let parent_norm = normalize_folder_path(parent_folder);
+        if src_norm.is_empty() {
+            return false;
+        }
+        if let Some(target) = insert_before_subfolder_path {
+            if src_norm.eq_ignore_ascii_case(&normalize_folder_path(target)) {
+                return false;
+            }
+        }
+        let in_subtree = |bm: &Bookmark, root: &str| -> bool {
+            let cur = normalize_folder_path(&bm.folder);
+            let prefix = format!("{root}/");
+            cur.eq_ignore_ascii_case(root)
+                || strip_folder_prefix_ascii_ci(&cur, &prefix).is_some_and(|rest| !rest.is_empty())
+        };
+        let in_parent_subfolders = |bm: &Bookmark| -> bool {
+            if parent_norm.is_empty() {
+                !normalize_folder_path(&bm.folder).is_empty()
+            } else {
+                let cur = normalize_folder_path(&bm.folder);
+                let prefix = format!("{parent_norm}/");
+                strip_folder_prefix_ascii_ci(&cur, &prefix).is_some_and(|rest| !rest.is_empty())
+            }
+        };
+
+        let orig_order: Vec<usize> = (0..self.items.len()).collect();
+        let tagged: Vec<(usize, Bookmark)> = self.items.drain(..).enumerate().collect();
+        let mut moving = Vec::new();
+        let mut remaining = Vec::new();
+        for item in tagged {
+            if in_subtree(&item.1, &src_norm) {
+                moving.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        if moving.is_empty() {
+            self.items = remaining.into_iter().map(|(_, b)| b).collect();
+            return false;
+        }
+
+        let insert_pos = match insert_before_subfolder_path {
+            Some(target) => {
+                let target_norm = normalize_folder_path(target);
+                remaining
+                    .iter()
+                    .position(|(_, bm)| in_subtree(bm, &target_norm))
+                    .unwrap_or(remaining.len())
+            }
+            None => remaining
+                .iter()
+                .rposition(|(_, bm)| in_parent_subfolders(bm))
+                .map(|p| p + 1)
+                .unwrap_or(remaining.len()),
+        };
+
+        let mut merged = Vec::with_capacity(remaining.len() + moving.len());
+        merged.extend(remaining.drain(..insert_pos));
+        merged.extend(moving);
+        merged.extend(remaining);
+
+        let changed = merged
+            .iter()
+            .map(|(i, _)| *i)
+            .ne(orig_order.iter().copied());
+        self.items = merged.into_iter().map(|(_, b)| b).collect();
+        changed
+    }
+
     pub fn bookmarks_in_folder(&self, folder: &str) -> Vec<Bookmark> {
         let target = normalize_folder_path(folder);
         let prefix = format!("{target}/");
@@ -1324,5 +1540,100 @@ mod tests {
         assert_eq!(store.bookmarks_in_folder("日本語").len(), 1);
         assert_eq!(store.delete_folder("Projects"), 1);
         assert_eq!(store.items.len(), 3);
+    }
+
+    #[test]
+    fn reorder_top_entry_and_move_to_folder() {
+        let mut store = BookmarkStore::default();
+        store.add_bookmark_in_folder("A".into(), "https://a.test".into(), "".into());
+        store.add_bookmark_in_folder("W1".into(), "https://w1.test".into(), "Work".into());
+        store.add_bookmark_in_folder("B".into(), "https://b.test".into(), "".into());
+        store.add_bookmark_in_folder("W2".into(), "https://w2.test".into(), "Work/Sub".into());
+        store.add_bookmark_in_folder("C".into(), "https://c.test".into(), "".into());
+
+        // Move folder "Work" before "A"
+        assert!(store.reorder_top_entry(
+            &BookmarkBarEntry::Folder("Work".into()),
+            Some(&BookmarkBarEntry::Bookmark(0)),
+        ));
+        let entries = store.top_bar_entries_with_options(true, &[]);
+        let labels: Vec<String> = entries
+            .iter()
+            .map(|e| match e {
+                BookmarkBarEntry::Folder(n) => format!("F:{n}"),
+                BookmarkBarEntry::Bookmark(i) => format!("B:{}", store.items[*i].title),
+            })
+            .collect();
+        assert_eq!(labels, vec!["F:Work", "B:A", "B:B", "B:C"]);
+        // Items inside "Work" preserve their relative order
+        assert_eq!(store.items[0].title, "W1");
+        assert_eq!(store.items[1].title, "W2");
+
+        // Move "A" to the end
+        let a_idx = store.items.iter().position(|b| b.title == "A").unwrap();
+        assert!(store.reorder_top_entry(&BookmarkBarEntry::Bookmark(a_idx), None));
+        let labels2: Vec<String> = store
+            .top_bar_entries_with_options(true, &[])
+            .iter()
+            .map(|e| match e {
+                BookmarkBarEntry::Folder(n) => format!("F:{n}"),
+                BookmarkBarEntry::Bookmark(i) => format!("B:{}", store.items[*i].title),
+            })
+            .collect();
+        assert_eq!(labels2, vec!["F:Work", "B:B", "B:C", "B:A"]);
+
+        // Move "B" into folder "Work"
+        let b_idx = store.items.iter().position(|b| b.title == "B").unwrap();
+        assert!(store.move_bookmark_to_folder(b_idx, "Work"));
+        assert_eq!(store.items[b_idx].folder, "Work");
+        let labels3: Vec<String> = store
+            .top_bar_entries_with_options(true, &[])
+            .iter()
+            .map(|e| match e {
+                BookmarkBarEntry::Folder(n) => format!("F:{n}"),
+                BookmarkBarEntry::Bookmark(i) => format!("B:{}", store.items[*i].title),
+            })
+            .collect();
+        assert_eq!(labels3, vec!["F:Work", "B:C", "B:A"]);
+    }
+
+    #[test]
+    fn reorder_inside_folder_bookmarks_and_subfolders() {
+        let mut store = BookmarkStore::default();
+        store.add_bookmark_in_folder("D1".into(), "https://d1.test".into(), "Root".into());
+        store.add_bookmark_in_folder("S1a".into(), "https://s1a.test".into(), "Root/Alpha".into());
+        store.add_bookmark_in_folder("D2".into(), "https://d2.test".into(), "Root".into());
+        store.add_bookmark_in_folder("S2a".into(), "https://s2a.test".into(), "Root/Beta".into());
+        store.add_bookmark_in_folder("D3".into(), "https://d3.test".into(), "Root".into());
+
+        // Reorder direct bookmark D3 before D1 inside "Root"
+        assert!(store.reorder_bookmark_in_folder("Root", "https://d3.test", Some("https://d1.test")));
+        let direct: Vec<&str> = store
+            .items
+            .iter()
+            .filter(|b| b.folder == "Root")
+            .map(|b| b.title.as_str())
+            .collect();
+        assert_eq!(direct, vec!["D3", "D1", "D2"]);
+
+        // Reorder direct bookmark D3 to end of "Root"
+        assert!(store.reorder_bookmark_in_folder("Root", "https://d3.test", None));
+        let direct2: Vec<&str> = store
+            .items
+            .iter()
+            .filter(|b| b.folder == "Root")
+            .map(|b| b.title.as_str())
+            .collect();
+        assert_eq!(direct2, vec!["D1", "D2", "D3"]);
+
+        // Reorder subfolder "Root/Beta" before "Root/Alpha"
+        assert!(store.reorder_subfolder_in_folder("Root", "Root/Beta", Some("Root/Alpha")));
+        let subs: Vec<&str> = store
+            .items
+            .iter()
+            .filter(|b| b.folder.starts_with("Root/"))
+            .map(|b| b.folder.as_str())
+            .collect();
+        assert_eq!(subs, vec!["Root/Beta", "Root/Alpha"]);
     }
 }

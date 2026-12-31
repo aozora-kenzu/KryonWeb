@@ -8,7 +8,7 @@ use crate::theme::{Rgb, Theme};
 use crate::wallpaper::paint_wallpaper;
 use std::collections::HashMap;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Gdi::{IntersectClipRect, RestoreDC, SaveDC, HDC};
+use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, IntersectClipRect, RestoreDC, SaveDC, HDC, HFONT};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +79,10 @@ pub struct TabDragVisual {
     pub dragging_group: Option<u32>,
     pub drop_bar: Option<RECT>,
     pub highlight_group: Option<u32>,
+    pub dragging_bm_item: Option<usize>,
+    pub dragging_bm_folder: Option<usize>,
+    pub bm_drop_bar: Option<RECT>,
+    pub bm_highlight_folder: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -177,6 +181,7 @@ impl LayoutRects {
         height: i32,
         dpi: u32,
         edit_height: i32,
+        font_badge: HFONT,
         tabs_mgr: &TabManager,
         bookmarks: &BookmarkStore,
         pinned_ext_indices: &[usize],
@@ -738,13 +743,27 @@ impl LayoutRects {
                 &config.empty_bookmark_folders,
             );
             let item_gap = s(if bookmarks_icons_only { 4 } else { 5 });
+            let measure_dc = if !bookmarks_icons_only && !font_badge.0.is_null() {
+                let dc = unsafe { CreateCompatibleDC(None) };
+                if dc.0.is_null() { None } else { Some(dc) }
+            } else {
+                None
+            };
+            let measure_label = |text: &str| -> i32 {
+                if let Some(dc) = measure_dc {
+                    crate::brand_ui::measure_text_width(dc, font_badge, text)
+                } else {
+                    text.chars().count() as i32 * s(6)
+                }
+            };
             let entry_width = |entry: &BookmarkBarEntry| -> i32 {
                 match entry {
                     BookmarkBarEntry::Folder(name) => {
                         if bookmarks_icons_only {
                             s(28)
                         } else {
-                            (name.chars().count() as i32 * s(7) + s(30)).clamp(s(66), s(168))
+                            // Match paint padding: s(23) left (icon + gap) + s(6) right + s(2) rounding buffer.
+                            (measure_label(name) + s(31)).clamp(s(40), s(168))
                         }
                     }
                     BookmarkBarEntry::Bookmark(i) => {
@@ -752,7 +771,7 @@ impl LayoutRects {
                         if bookmarks_icons_only {
                             s(28)
                         } else {
-                            (bm.title.chars().count() as i32 * s(7) + s(26)).clamp(s(64), s(156))
+                            (measure_label(&bm.title) + s(31)).clamp(s(40), s(156))
                         }
                     }
                 }
@@ -804,6 +823,9 @@ impl LayoutRects {
                     }
                 }
                 bx += est_w + item_gap;
+            }
+            if let Some(dc) = measure_dc {
+                unsafe { let _ = DeleteDC(dc); }
             }
             if bookmark_overflow_entries.is_empty() {
                 bookmark_overflow_btn = empty_rect();
@@ -1496,19 +1518,32 @@ pub fn paint_chrome(
         canvas.fill_rect(0.0, layout.bookmarks_bar.top as f32, layout.width as f32, rect_h(&layout.bookmarks_bar), theme.toolbar_bg, 255);
         canvas.draw_line(0.0, layout.bookmarks_bar.bottom as f32 - 0.5, layout.width as f32, layout.bookmarks_bar.bottom as f32 - 0.5, 1.0, theme.border, 255);
         for (i, (name, frc)) in layout.bookmark_folders.iter().enumerate() {
-            if hover == HitTarget::BookmarkFolder(i) {
+            let is_bm_dragged = drag_visual.and_then(|d| d.dragging_bm_folder) == Some(i);
+            let is_bm_hl = drag_visual.and_then(|d| d.bm_highlight_folder) == Some(i);
+            if is_bm_hl {
+                canvas.fill_round_rect(frc.left as f32, frc.top as f32, rect_w(frc), rect_h(frc), s(6), theme.accent, 52);
+                canvas.stroke_round_rect(frc.left as f32 + 0.5, frc.top as f32 + 0.5, rect_w(frc) - 1.0, rect_h(frc) - 1.0, s(6), 1.4, theme.accent, 235);
+            } else if is_bm_dragged {
+                canvas.fill_round_rect(frc.left as f32, frc.top as f32, rect_w(frc), rect_h(frc), s(6), theme.card_hover_bg, 120);
+                canvas.stroke_round_rect(frc.left as f32 + 0.5, frc.top as f32 + 0.5, rect_w(frc) - 1.0, rect_h(frc) - 1.0, s(6), 1.0, theme.accent, 140);
+            } else if hover == HitTarget::BookmarkFolder(i) {
                 canvas.fill_round_rect(frc.left as f32, frc.top as f32, rect_w(frc), rect_h(frc), s(6), theme.card_hover_bg, 255);
             }
+            let ic_alpha = if is_bm_dragged { 125 } else { 235 };
             if layout.bookmarks_icons_only {
-                canvas.icon_folder(center_x(frc), center_y(frc), s(12), stroke * 0.9, theme.accent_warm, 240);
+                canvas.icon_folder(center_x(frc), center_y(frc), s(12), stroke * 0.9, theme.accent_warm, if is_bm_dragged { 125 } else { 240 });
             } else {
-                canvas.icon_folder(frc.left as f32 + s(12), center_y(frc), s(11), stroke * 0.9, theme.accent_warm, 235);
-                draw_text_ellipsis(hdc, assets.font_badge, name, RECT { left: frc.left + scale(23, layout.dpi), top: frc.top, right: frc.right - scale(6, layout.dpi), bottom: frc.bottom }, theme.text_primary);
+                canvas.icon_folder(frc.left as f32 + s(12), center_y(frc), s(11), stroke * 0.9, theme.accent_warm, ic_alpha);
+                draw_text_ellipsis(hdc, assets.font_badge, name, RECT { left: frc.left + scale(23, layout.dpi), top: frc.top, right: frc.right - scale(6, layout.dpi), bottom: frc.bottom }, if is_bm_dragged { theme.text_muted } else { theme.text_primary });
             }
         }
         for br in &layout.bookmark_items {
             if let Some(bm) = bookmarks.items.get(br.index) {
-                if hover == HitTarget::BookmarkItem(br.index) {
+                let is_bm_dragged = drag_visual.and_then(|d| d.dragging_bm_item) == Some(br.index);
+                if is_bm_dragged {
+                    canvas.fill_round_rect(br.bounds.left as f32, br.bounds.top as f32, rect_w(&br.bounds), rect_h(&br.bounds), s(6), theme.card_hover_bg, 120);
+                    canvas.stroke_round_rect(br.bounds.left as f32 + 0.5, br.bounds.top as f32 + 0.5, rect_w(&br.bounds) - 1.0, rect_h(&br.bounds) - 1.0, s(6), 1.0, theme.accent, 140);
+                } else if hover == HitTarget::BookmarkItem(br.index) {
                     canvas.fill_round_rect(br.bounds.left as f32, br.bounds.top as f32, rect_w(&br.bounds), rect_h(&br.bounds), s(6), theme.card_hover_bg, 255);
                 }
                 let bm_fav = crate::blocker::extract_host(&bm.url)
@@ -1527,11 +1562,14 @@ pub fn paint_chrome(
                         let fsz = s(14);
                         canvas.draw_image(img, br.bounds.left as f32 + s(5), center_y(&br.bounds) - fsz * 0.5, fsz, fsz);
                     } else {
-                        canvas.icon_star(br.bounds.left as f32 + s(11), center_y(&br.bounds), s(9), stroke * 0.85, theme.accent_warm, 220, true);
+                        canvas.icon_star(br.bounds.left as f32 + s(11), center_y(&br.bounds), s(9), stroke * 0.85, theme.accent_warm, if is_bm_dragged { 120 } else { 220 }, true);
                     }
-                    draw_text_ellipsis(hdc, assets.font_badge, &bm.title, RECT { left: br.bounds.left + scale(23, layout.dpi), top: br.bounds.top, right: br.bounds.right - scale(6, layout.dpi), bottom: br.bounds.bottom }, theme.text_primary);
+                    draw_text_ellipsis(hdc, assets.font_badge, &bm.title, RECT { left: br.bounds.left + scale(23, layout.dpi), top: br.bounds.top, right: br.bounds.right - scale(6, layout.dpi), bottom: br.bounds.bottom }, if is_bm_dragged { theme.text_muted } else { theme.text_primary });
                 }
             }
+        }
+        if let Some(bar) = drag_visual.and_then(|d| d.bm_drop_bar) {
+            canvas.fill_round_rect(bar.left as f32, bar.top as f32, rect_w(&bar).max(2.0), rect_h(&bar).max(2.0), s(2), theme.accent, 255);
         }
         if layout.bookmark_overflow_btn.right > layout.bookmark_overflow_btn.left {
             let orc = &layout.bookmark_overflow_btn;

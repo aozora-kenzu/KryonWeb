@@ -169,6 +169,30 @@ enum TabDropAction {
     MoveGroup(u32, usize),
 }
 
+#[derive(Debug, Clone)]
+struct BookmarkDragState {
+    src: BookmarkBarEntry,
+    src_folder_layout_idx: Option<usize>,
+    start_x: i32,
+    start_y: i32,
+    cur_x: i32,
+    cur_y: i32,
+    active: bool,
+}
+
+#[derive(Debug, Clone)]
+enum BookmarkDropAction {
+    None,
+    Reorder {
+        src: BookmarkBarEntry,
+        insert_before: Option<BookmarkBarEntry>,
+    },
+    MoveToFolder {
+        bm_idx: usize,
+        folder: String,
+    },
+}
+
 pub struct App {
     hwnd: HWND,
     edit_hwnd: HWND,
@@ -243,6 +267,7 @@ pub struct App {
     vtab_max_scroll: i32,
     vtab_hovered: bool,
     tab_drag: Option<TabDragState>,
+    bm_drag: Option<BookmarkDragState>,
     translate_output: String,
     translate_busy: bool,
     ext_busy: bool,
@@ -525,7 +550,7 @@ impl App {
             .filter(|(_, e)| e.enabled && e.pinned)
             .map(|(i, _)| i)
             .collect();
-        let layout = LayoutRects::compute(initial_w, initial_h, eff_dpi, assets.edit_height, &tabs, &bookmarks, &pinned_ext_indices, &config, false, 0, false, false, is_webapp);
+        let layout = LayoutRects::compute(initial_w, initial_h, eff_dpi, assets.edit_height, assets.font_badge, &tabs, &bookmarks, &pinned_ext_indices, &config, false, 0, false, false, is_webapp);
 
         let edit_hwnd = unsafe {
             CreateWindowExW(
@@ -657,6 +682,7 @@ impl App {
             vtab_max_scroll: 0,
             vtab_hovered: false,
             tab_drag: None,
+            bm_drag: None,
             translate_output: String::new(),
             translate_busy: false,
             ext_busy: false,
@@ -1082,6 +1108,7 @@ impl App {
             (rc.bottom - rc.top).max(0),
             eff_dpi,
             self.assets.edit_height,
+            self.assets.font_badge,
             &self.tabs,
             &self.bookmarks,
             &pinned_ext,
@@ -2236,6 +2263,104 @@ impl App {
                 self.config.show_other_bookmarks = !self.config.show_other_bookmarks;
                 let _ = self.config.save(&self.storage);
                 self.update_layout();
+            }
+            PopupAction::BmContextMenu { target, screen_x, screen_y, parent_hwnd } => {
+                if parent_hwnd != 0 {
+                    let opened = crate::popup::open_bookmark_context_submenu(
+                        HWND(parent_hwnd as *mut _),
+                        target.clone(),
+                        screen_x,
+                        screen_y,
+                        self.bm_clipboard.is_some(),
+                    );
+                    if !opened {
+                        self.show_bookmark_context_menu(target, screen_x, screen_y);
+                    }
+                } else {
+                    self.show_bookmark_context_menu(target, screen_x, screen_y);
+                }
+            }
+            PopupAction::BmOverflowDrop {
+                src_idx,
+                insert_before_idx,
+                into_folder_idx,
+            } => {
+                let changed = if let Some(src_entry) = self.layout.bookmark_overflow_entries.get(src_idx).cloned() {
+                    if let Some(f_idx) = into_folder_idx {
+                        match (src_entry, self.layout.bookmark_overflow_entries.get(f_idx).cloned()) {
+                            (BookmarkBarEntry::Bookmark(bm_idx), Some(BookmarkBarEntry::Folder(dest_folder))) => {
+                                let ok = self.bookmarks.move_bookmark_to_folder(bm_idx, &dest_folder);
+                                if ok {
+                                    self.config.empty_bookmark_folders.retain(|f| !f.eq_ignore_ascii_case(&dest_folder));
+                                    let _ = self.config.save(&self.storage);
+                                }
+                                ok
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        let insert_before = insert_before_idx
+                            .and_then(|j| self.layout.bookmark_overflow_entries.get(j).cloned());
+                        self.bookmarks.reorder_top_entry(&src_entry, insert_before.as_ref())
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    let _ = self.bookmarks.save(&self.storage.bookmarks_path());
+                    self.update_layout();
+                    self.invalidate();
+                }
+                self.open_bookmark_overflow_popup();
+            }
+            PopupAction::BmFolderDrop {
+                folder_path,
+                src_is_folder,
+                src_target,
+                insert_before_target,
+                into_folder_path,
+            } => {
+                let changed = if let Some(dest_folder) = into_folder_path {
+                    if !src_is_folder {
+                        if let Some(bm_idx) = self.bookmarks.items.iter().position(|bm| {
+                            bm.folder.trim().eq_ignore_ascii_case(folder_path.trim())
+                                && bm.url.eq_ignore_ascii_case(&src_target)
+                        }) {
+                            let ok = self.bookmarks.move_bookmark_to_folder(bm_idx, &dest_folder);
+                            if ok {
+                                self.config
+                                    .empty_bookmark_folders
+                                    .retain(|f| !f.eq_ignore_ascii_case(&dest_folder));
+                                let _ = self.config.save(&self.storage);
+                            }
+                            ok
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else if src_is_folder {
+                    self.bookmarks.reorder_subfolder_in_folder(
+                        &folder_path,
+                        &src_target,
+                        insert_before_target.as_deref(),
+                    )
+                } else {
+                    self.bookmarks.reorder_bookmark_in_folder(
+                        &folder_path,
+                        &src_target,
+                        insert_before_target.as_deref(),
+                    )
+                };
+                if changed {
+                    let _ = self.bookmarks.save(&self.storage.bookmarks_path());
+                    self.update_layout();
+                    self.invalidate();
+                }
+                if let Some(anchor_rc) = self.bm_folder_anchor_rc {
+                    self.open_bookmark_folder_popup(&folder_path, anchor_rc);
+                }
             }
             PopupAction::BmNoop => {}
             PopupAction::TabNew => self.open_new_tab(INTERNAL_NEWTAB, false),
@@ -4536,6 +4661,134 @@ impl App {
         }
     }
 
+    fn compute_bookmark_drag_target(&self, drag: &BookmarkDragState) -> (TabDragVisual, BookmarkDropAction) {
+        let mut vis = TabDragVisual::default();
+        if !drag.active {
+            return (vis, BookmarkDropAction::None);
+        }
+        let dpi = self.effective_dpi();
+        let bar_th = scale(3, dpi).max(2);
+        let x = drag.cur_x;
+        let y = drag.cur_y;
+        match drag.src {
+            BookmarkBarEntry::Bookmark(idx) => vis.dragging_bm_item = Some(idx),
+            BookmarkBarEntry::Folder(_) => vis.dragging_bm_folder = drag.src_folder_layout_idx,
+        }
+
+        // Dropping a bookmark into the middle 60% of a visible folder moves it into that folder.
+        if let BookmarkBarEntry::Bookmark(bm_idx) = drag.src {
+            for (i, (name, frc)) in self.layout.bookmark_folders.iter().enumerate() {
+                if contains(frc, x, y) {
+                    let w = (frc.right - frc.left).max(1);
+                    let left_band = frc.left + w / 5;
+                    let right_band = frc.right - w / 5;
+                    if x >= left_band && x < right_band {
+                        vis.bm_highlight_folder = Some(i);
+                        return (
+                            vis,
+                            BookmarkDropAction::MoveToFolder {
+                                bm_idx,
+                                folder: name.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Collect all visible top-bar entries sorted left-to-right.
+        let mut items: Vec<(BookmarkBarEntry, RECT)> =
+            Vec::with_capacity(self.layout.bookmark_folders.len() + self.layout.bookmark_items.len());
+        for (name, frc) in &self.layout.bookmark_folders {
+            items.push((BookmarkBarEntry::Folder(name.clone()), *frc));
+        }
+        for br in &self.layout.bookmark_items {
+            items.push((BookmarkBarEntry::Bookmark(br.index), br.bounds));
+        }
+        items.sort_by_key(|(_, rc)| rc.left);
+        if items.is_empty() {
+            return (vis, BookmarkDropAction::None);
+        }
+
+        // Dropping on the ">>" overflow button sends the entry to the end of the bar.
+        if self.layout.bookmark_overflow_btn.right > self.layout.bookmark_overflow_btn.left
+            && contains(&self.layout.bookmark_overflow_btn, x, y)
+        {
+            let orc = self.layout.bookmark_overflow_btn;
+            vis.bm_drop_bar = Some(RECT {
+                left: orc.left - bar_th - 1,
+                top: orc.top + 2,
+                right: orc.left - 1,
+                bottom: orc.bottom - 2,
+            });
+            return (
+                vis,
+                BookmarkDropAction::Reorder {
+                    src: drag.src.clone(),
+                    insert_before: None,
+                },
+            );
+        }
+
+        for (entry, rc) in &items {
+            if x < (rc.left + rc.right) / 2 {
+                vis.bm_drop_bar = Some(RECT {
+                    left: rc.left - bar_th - 1,
+                    top: rc.top + 2,
+                    right: rc.left - 1,
+                    bottom: rc.bottom - 2,
+                });
+                return (
+                    vis,
+                    BookmarkDropAction::Reorder {
+                        src: drag.src.clone(),
+                        insert_before: Some(entry.clone()),
+                    },
+                );
+            }
+        }
+
+        let (_, last_rc) = items.last().unwrap();
+        vis.bm_drop_bar = Some(RECT {
+            left: last_rc.right + 1,
+            top: last_rc.top + 2,
+            right: last_rc.right + 1 + bar_th,
+            bottom: last_rc.bottom - 2,
+        });
+        let insert_before = self.layout.bookmark_overflow_entries.first().cloned();
+        (
+            vis,
+            BookmarkDropAction::Reorder {
+                src: drag.src.clone(),
+                insert_before,
+            },
+        )
+    }
+
+    fn open_bookmark_overflow_popup(&mut self) {
+        let btn_rc = self.layout.bookmark_overflow_btn;
+        if btn_rc.right > btn_rc.left && !self.layout.bookmark_overflow_entries.is_empty() {
+            let entries: Vec<(bool, String, String)> = self
+                .layout
+                .bookmark_overflow_entries
+                .iter()
+                .filter_map(|e| match e {
+                    BookmarkBarEntry::Folder(name) => Some((true, name.clone(), name.clone())),
+                    BookmarkBarEntry::Bookmark(idx) => self
+                        .bookmarks
+                        .items
+                        .get(*idx)
+                        .map(|bm| (false, bm.title.clone(), bm.url.clone())),
+                })
+                .collect();
+            if !entries.is_empty() {
+                let all_bookmarks = self.all_bookmarks_snapshot();
+                self.bm_folder_anchor_rc = Some(btn_rc);
+                self.open_popup_at(&btn_rc, true, false, PopupKind::BookmarkOverflow { entries, all_bookmarks });
+            }
+        }
+    }
+
     fn compute_tab_drag_target(&self, drag: &TabDragState) -> (TabDragVisual, TabDropAction) {
         let mut vis = TabDragVisual::default();
         if !drag.active {
@@ -4779,7 +5032,17 @@ impl App {
                             self.panel_hits.borrow_mut().clear();
                             self.panel_max_scroll = 0;
                         } else {
-                            let drag_vis = self.tab_drag.as_ref().filter(|d| d.active).map(|d| self.compute_tab_drag_target(d).0);
+                            let drag_vis = self
+                                .tab_drag
+                                .as_ref()
+                                .filter(|d| d.active)
+                                .map(|d| self.compute_tab_drag_target(d).0)
+                                .or_else(|| {
+                                    self.bm_drag
+                                        .as_ref()
+                                        .filter(|d| d.active)
+                                        .map(|d| self.compute_bookmark_drag_target(d).0)
+                                });
                             paint_chrome(buf.hdc(), &canvas, &self.assets, &self.layout, &self.theme, self.lang, &self.config, &self.tabs, &self.bookmarks, &self.extensions, &self.ext_icons, &self.tab_favicons, &self.host_favicons, self.account.as_ref(), self.account_avatar_img.as_ref(), self.hover, self.pressed, self.edit_focused, is_bm, is_max, ram_total.round() as u32, mem_ratio, self.vtab_scroll, self.panel_open, self.load_progress, self.load_fade, self.load_phase, self.reload_kick, drag_vis.as_ref());
 
                             if is_newtab_url(&active_url) {
@@ -5032,27 +5295,7 @@ impl App {
                 }
             }
             HitTarget::BookmarkOverflow => {
-                let btn_rc = self.layout.bookmark_overflow_btn;
-                if btn_rc.right > btn_rc.left && !self.layout.bookmark_overflow_entries.is_empty() {
-                    let entries: Vec<(bool, String, String)> = self
-                        .layout
-                        .bookmark_overflow_entries
-                        .iter()
-                        .filter_map(|e| match e {
-                            BookmarkBarEntry::Folder(name) => Some((true, name.clone(), name.clone())),
-                            BookmarkBarEntry::Bookmark(idx) => self
-                                .bookmarks
-                                .items
-                                .get(*idx)
-                                .map(|bm| (false, bm.title.clone(), bm.url.clone())),
-                        })
-                        .collect();
-                    if !entries.is_empty() {
-                        let all_bookmarks = self.all_bookmarks_snapshot();
-                        self.bm_folder_anchor_rc = Some(btn_rc);
-                        self.open_popup_at(&btn_rc, true, false, PopupKind::BookmarkOverflow { entries, all_bookmarks });
-                    }
-                }
+                self.open_bookmark_overflow_popup();
             }
             HitTarget::BookmarkItem(i) | HitTarget::StartBookmark(i) => { if let Some(bm) = self.bookmarks.items.get(i).cloned() { self.navigate_active(&bm.url); } }
             HitTarget::StartSearch => self.focus_start_search(),
@@ -5304,6 +5547,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     return LRESULT(0);
                 }
             }
+            let bm_drag_update = if let Some(ref mut drag) = app.bm_drag {
+                drag.cur_x = x;
+                drag.cur_y = y;
+                let just_started = !drag.active
+                    && ((x - drag.start_x).abs() > thresh || (y - drag.start_y).abs() > thresh);
+                if just_started {
+                    drag.active = true;
+                }
+                Some((just_started, drag.active))
+            } else {
+                None
+            };
+            if let Some((just_started, is_active)) = bm_drag_update {
+                if just_started {
+                    app.hide_overlays();
+                }
+                if is_active {
+                    app.invalidate();
+                    return LRESULT(0);
+                }
+            }
             if let Some(ref mut tour) = app.welcome_tour {
                 let tour_dirty = tour.on_mouse_move(x, y);
                 app.hover = HitTarget::None;
@@ -5403,6 +5667,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         app.tab_drag = Some(TabDragState { kind: DragKind::Group(gid), start_x: x, start_y: y, cur_x: x, cur_y: y, active: false });
                         let _ = SetCapture(hwnd);
                     }
+                    HitTarget::BookmarkFolder(i) => {
+                        if let Some((name, _)) = app.layout.bookmark_folders.get(i).cloned() {
+                            app.bm_drag = Some(BookmarkDragState {
+                                src: BookmarkBarEntry::Folder(name),
+                                src_folder_layout_idx: Some(i),
+                                start_x: x,
+                                start_y: y,
+                                cur_x: x,
+                                cur_y: y,
+                                active: false,
+                            });
+                            let _ = SetCapture(hwnd);
+                        }
+                    }
+                    HitTarget::BookmarkItem(idx) => {
+                        app.bm_drag = Some(BookmarkDragState {
+                            src: BookmarkBarEntry::Bookmark(idx),
+                            src_folder_layout_idx: None,
+                            start_x: x,
+                            start_y: y,
+                            cur_x: x,
+                            cur_y: y,
+                            active: false,
+                        });
+                        let _ = SetCapture(hwnd);
+                    }
                     _ => {}
                 }
             }
@@ -5434,11 +5724,41 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     return LRESULT(0);
                 }
             }
+            if let Some(mut drag) = app.bm_drag.take() {
+                let _ = ReleaseCapture();
+                drag.cur_x = x;
+                drag.cur_y = y;
+                if drag.active {
+                    let (_, drop_action) = app.compute_bookmark_drag_target(&drag);
+                    let changed = match drop_action {
+                        BookmarkDropAction::Reorder { src, insert_before } => {
+                            app.bookmarks.reorder_top_entry(&src, insert_before.as_ref())
+                        }
+                        BookmarkDropAction::MoveToFolder { bm_idx, folder } => {
+                            let ok = app.bookmarks.move_bookmark_to_folder(bm_idx, &folder);
+                            if ok {
+                                app.config.empty_bookmark_folders.retain(|f| !f.eq_ignore_ascii_case(&folder));
+                                let _ = app.config.save(&app.storage);
+                            }
+                            ok
+                        }
+                        BookmarkDropAction::None => false,
+                    };
+                    if changed {
+                        let _ = app.bookmarks.save(&app.storage.bookmarks_path());
+                        app.update_layout();
+                    }
+                    app.invalidate();
+                    return LRESULT(0);
+                }
+            }
             app.on_click(x, y);
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            let changed = app.tab_drag.take().is_some() || app.pressed != HitTarget::None;
+            let changed = app.tab_drag.take().is_some()
+                || app.bm_drag.take().is_some()
+                || app.pressed != HitTarget::None;
             app.pressed = HitTarget::None;
             if changed {
                 app.invalidate();

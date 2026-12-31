@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-31
+Bookmarks Bar Drag-and-Drop, Nested Context Menus, and Spacing Polish
+
+### Added
+- **Bookmark & Folder Drag-and-Drop (`src/data.rs`, `src/popup.rs`, `src/ui.rs`, `src/app.rs`):** Drag to reorder bookmarks and folders, or drop bookmarks directly into folders, across the Bookmarks Bar, the "More bookmarks" (`»`) overflow menu, and inside Bookmark Folder popups (including nested subfolders) with live drop-line and target-folder indicators.
+- **Right-Click Context Menus Inside Bookmark Popups (`src/popup.rs`, `src/app.rs`):** Added right-click context menu support for subfolders, bookmark items, and empty/header areas inside Bookmark Folder and "More bookmarks" popups, opening as a nested child popup so the parent menu stays open.
+
+### Changed
+- **Proportional Bookmarks Bar Spacing (`src/ui.rs`, `src/app.rs`):** Replaced character-count width estimation with actual `Segoe UI` GDI+ text width measurement (`measure_text_width` using `font_badge`), eliminating uneven trailing padding on bookmark folders and items.
+
+### Fixed
+- **Popup Drag-and-Drop Drop Cancellation (`src/popup.rs`):** Captured and cleared `bm_drag_active` before calling `ReleaseCapture()` in `WM_LBUTTONUP` so `WM_CAPTURECHANGED` no longer cancels valid drops inside "More bookmarks" and Bookmark Folder popups.
+- **Safe WebView2 Controller Close (`src/engine.rs`):** Released the `controllers` mutable borrow and cleared `mem_cache` before calling `ICoreWebView2Controller::Close()` to prevent re-entrant borrow panics.
+
 ## [1.0.3] - 2026-12-30
 WebApp Cold-Start Fix, Shield Stamp Cache, and Animated Refresh Button
 
