@@ -36,6 +36,10 @@ pub struct DownloadItem {
     pub last_sample_bytes: i64,
     #[serde(skip)]
     pub last_sample_ms: u64,
+    #[serde(skip)]
+    pub segments: Vec<(u64, u64, u64)>,
+    #[serde(skip)]
+    pub show_details: bool,
 }
 
 impl DownloadItem {
@@ -245,6 +249,8 @@ impl DownloadStore {
                     speed_bps: 0.0,
                     last_sample_bytes: received_bytes,
                     last_sample_ms: now_ms,
+                    segments: Vec::new(),
+                    show_details: false,
                 },
             );
         }
@@ -350,6 +356,75 @@ impl DownloadStore {
     }
 }
 
+pub const DOWNLOAD_CATEGORY_FOLDERS: [&str; 5] = [
+    "Compressed",
+    "Documents",
+    "Music",
+    "Programs",
+    "Video",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadCategory {
+    Compressed,
+    Documents,
+    Music,
+    Programs,
+    Video,
+    General,
+}
+
+impl DownloadCategory {
+    pub fn folder_name(self) -> Option<&'static str> {
+        match self {
+            DownloadCategory::Compressed => Some("Compressed"),
+            DownloadCategory::Documents => Some("Documents"),
+            DownloadCategory::Music => Some("Music"),
+            DownloadCategory::Programs => Some("Programs"),
+            DownloadCategory::Video => Some("Video"),
+            DownloadCategory::General => None,
+        }
+    }
+}
+
+pub fn classify_download_category(filename: &str) -> DownloadCategory {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "cab" | "iso" | "tgz"
+        | "tbz2" | "txz" | "br" | "lz4" => DownloadCategory::Compressed,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
+        | "txt" | "rtf" | "csv" | "epub" | "md" | "json" | "xml" | "chm" | "djvu" => {
+            DownloadCategory::Documents
+        }
+        "mp3" | "flac" | "wav" | "aac" | "ogg" | "opus" | "m4a" | "wma" | "alac" | "aiff"
+        | "mid" | "midi" => DownloadCategory::Music,
+        "exe" | "msi" | "msix" | "appx" | "dmg" | "pkg" | "deb" | "rpm" | "appimage" | "bat"
+        | "cmd" | "ps1" | "sh" | "apk" | "bin" | "jar" => DownloadCategory::Programs,
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "ts" | "m2ts" | "mpg"
+        | "mpeg" | "3gp" | "ogv" => DownloadCategory::Video,
+        _ => DownloadCategory::General,
+    }
+}
+
+pub fn ensure_download_category_dirs(base_dir: &Path) {
+    let _ = fs::create_dir_all(base_dir);
+    for folder in DOWNLOAD_CATEGORY_FOLDERS {
+        let _ = fs::create_dir_all(base_dir.join(folder));
+    }
+}
+
+pub fn categorized_target_path(base_dir: &Path, filename: &str) -> std::path::PathBuf {
+    ensure_download_category_dirs(base_dir);
+    match classify_download_category(filename).folder_name() {
+        Some(cat_dir) => base_dir.join(cat_dir).join(filename),
+        None => base_dir.join(filename),
+    }
+}
+
 pub fn is_executable_download(path: &str) -> bool {
     let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
         return false;
@@ -451,6 +526,8 @@ mod tests {
             speed_bps: 1024.0 * 1024.0,
             last_sample_bytes: 0,
             last_sample_ms: 0,
+            segments: Vec::new(),
+            show_details: false,
         };
         let label = item.status_label();
         assert!(label.contains("1.00 MB/s"));
@@ -545,6 +622,35 @@ mod tests {
             None
         );
         assert_eq!(store.items.len(), 1);
+    }
+
+    #[test]
+    fn classifies_idm_style_download_categories() {
+        assert_eq!(classify_download_category("archive.zip"), DownloadCategory::Compressed);
+        assert_eq!(classify_download_category("backup.7Z"), DownloadCategory::Compressed);
+        assert_eq!(classify_download_category("report.pdf"), DownloadCategory::Documents);
+        assert_eq!(classify_download_category("slides.pptx"), DownloadCategory::Documents);
+        assert_eq!(classify_download_category("song.mp3"), DownloadCategory::Music);
+        assert_eq!(classify_download_category("track.flac"), DownloadCategory::Music);
+        assert_eq!(classify_download_category("setup.exe"), DownloadCategory::Programs);
+        assert_eq!(classify_download_category("installer.msi"), DownloadCategory::Programs);
+        assert_eq!(classify_download_category("movie.mp4"), DownloadCategory::Video);
+        assert_eq!(classify_download_category("clip.mkv"), DownloadCategory::Video);
+        assert_eq!(classify_download_category("unknown.xyz"), DownloadCategory::General);
+    }
+
+    #[test]
+    fn ensures_category_folders_and_builds_target_path() {
+        let tmp = std::env::temp_dir().join(format!("kryonweb_dlcat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let p = categorized_target_path(&tmp, "KryonDesk.exe");
+        assert_eq!(p, tmp.join("Programs").join("KryonDesk.exe"));
+        for sub in DOWNLOAD_CATEGORY_FOLDERS {
+            assert!(tmp.join(sub).is_dir(), "expected category dir {sub}");
+        }
+        let g = categorized_target_path(&tmp, "blob.dat");
+        assert_eq!(g, tmp.join("blob.dat"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

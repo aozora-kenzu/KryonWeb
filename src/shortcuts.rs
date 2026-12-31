@@ -36,6 +36,10 @@ pub enum ShortcutAction {
     OpenSettings,
     ToggleFullscreen,
     ToggleDevTools,
+    ScreenshotVisible,
+    ScreenshotFullPage,
+    ScreenshotRegion,
+    ScanQrCode,
 }
 
 impl ShortcutAction {
@@ -56,6 +60,10 @@ impl ShortcutAction {
         ShortcutAction::OpenSettings,
         ShortcutAction::ToggleFullscreen,
         ShortcutAction::ToggleDevTools,
+        ShortcutAction::ScreenshotVisible,
+        ShortcutAction::ScreenshotFullPage,
+        ShortcutAction::ScreenshotRegion,
+        ShortcutAction::ScanQrCode,
     ];
 
     pub fn id(self) -> &'static str {
@@ -76,6 +84,10 @@ impl ShortcutAction {
             ShortcutAction::OpenSettings => "open_settings",
             ShortcutAction::ToggleFullscreen => "fullscreen",
             ShortcutAction::ToggleDevTools => "devtools",
+            ShortcutAction::ScreenshotVisible => "screenshot_visible",
+            ShortcutAction::ScreenshotFullPage => "screenshot_full",
+            ShortcutAction::ScreenshotRegion => "screenshot_region",
+            ShortcutAction::ScanQrCode => "scan_qr",
         }
     }
 
@@ -101,6 +113,10 @@ impl ShortcutAction {
             ShortcutAction::OpenSettings => "settings",
             ShortcutAction::ToggleFullscreen => "sc_fullscreen",
             ShortcutAction::ToggleDevTools => "devtools",
+            ShortcutAction::ScreenshotVisible => "sc_screenshot",
+            ShortcutAction::ScreenshotFullPage => "sc_screenshot_full",
+            ShortcutAction::ScreenshotRegion => "sc_screenshot_region",
+            ShortcutAction::ScanQrCode => "sc_scan_qr",
         }
     }
 
@@ -122,6 +138,10 @@ impl ShortcutAction {
             ShortcutAction::OpenSettings => KeyBinding::ctrl(VK_OEM_COMMA),
             ShortcutAction::ToggleFullscreen => KeyBinding::plain(VK_F11),
             ShortcutAction::ToggleDevTools => KeyBinding::plain(VK_F12),
+            ShortcutAction::ScreenshotVisible => KeyBinding::ctrl_shift(b'S' as u32),
+            ShortcutAction::ScreenshotFullPage => KeyBinding::ctrl_shift(b'F' as u32),
+            ShortcutAction::ScreenshotRegion => KeyBinding::ctrl_shift(b'X' as u32),
+            ShortcutAction::ScanQrCode => KeyBinding::ctrl_shift(b'Q' as u32),
         }
     }
 }

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.2] - 2027-01-01
+Segmented Fast Downloads, Category Folders, Screenshot Tools, and QR Scanner
+
+### Added
+- **Multi-Connection Segmented Downloader (`src/fast_dl.rs`, `src/engine.rs`, `src/app.rs`):** Added clean-room WinHTTP parallel HTTP/HTTPS downloading (configurable 2–16 connections, default 6) for range-capable files `>= 2 MB` with dynamic work-stealing, 256 KB read / 512 KB write buffering, persistent `.part`/`.part.json` resume across restarts, WebView2 cookie forwarding, WireGuard VPN proxy routing, and a shared `SpeedLimiter`. Automatically falls back to WebView2 when ranges are unsupported.
+- **IDM/MDM-Style Download Categories & Details View (`src/downloads.rs`, `src/panel.rs`, `src/pages.rs`, `src/config.rs`):** Automatically creates and sorts downloads into `Compressed`, `Documents`, `Music`, `Programs`, and `Video` subfolders under `KryonWeb Downloads`. Added a **`Details` / `Hide`** toggle on parallel download cards showing a segmented progress map and live per-connection bars, plus **Auto-categorize**, **Parallel connections**, and **Speed limit** controls in *Settings → Downloads*.
+- **Screenshot Tools & Offline QR Code Scanner (`src/capture.rs`, `src/engine.rs`, `src/shortcuts.rs`, `src/i18n.rs`, `src/i18n_extra.rs`, `Cargo.toml`):** Added Visible (`Ctrl+Shift+S`), Full Page (`Ctrl+Shift+F`), and interactive Region Select (`Ctrl+Shift+X`) screenshots saving PNGs to `Screenshots\` and copying `CF_DIB` to the clipboard, plus offline QR Code scanning (`Ctrl+Shift+Q`) powered by `rqrr` with clipboard copy and URL launch confirmation. All shortcuts are customizable in *Settings → Shortcuts* and translated across 12 languages.
+
+### Fixed
+- **Download Side Panel Auto-Open & Live Progress Tick (`src/app.rs`):** Automatically opens and switches the side panel to the **Downloads** tab whenever a new fast or WebView2 download starts. Moved `sync_fast_dl_progress()` / `sync_media_job_progress()` from the 15s `TIMER_EMBER` timer to the 750ms `TIMER_VPN_STATUS` timer for responsive live speed, ETA, and progress updates.
+
 ## [2.0.1] - 2027-01-01
 WebView2 Invalid-State Recovery and Download Pause/Resume/Cancel Fix
 

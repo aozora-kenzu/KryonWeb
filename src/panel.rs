@@ -50,6 +50,7 @@ pub enum PanelAction {
     PauseDownload(u64),
     ResumeDownload(u64),
     CancelDownload(u64),
+    ToggleDownloadDetails(u64),
     RetryDownload(u64),
     RemoveDownload(u64),
     OpenDownload(String),
@@ -506,8 +507,13 @@ pub fn paint_side_panel(
             } else {
                 for d in downloads.items.iter().take(40) {
                     let is_exec = crate::downloads::is_executable_download(if d.path.is_empty() { &d.filename } else { &d.path });
-                    canvas.fill_round_rect(left as f32, y as f32, body_w as f32, sf(78), sf(9), theme.card_bg, 255);
-                    canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, body_w as f32 - 1.0, sf(77), sf(9), 1.0, if is_exec && d.state == DownloadState::Completed { Rgb::new(0xF5, 0x9E, 0x0B) } else { theme.border }, 210);
+                    let has_segs = !d.segments.is_empty();
+                    let expanded = has_segs && d.show_details;
+                    let max_rows = d.segments.len().min(16);
+                    let extra_h = if expanded { s(18) + (max_rows as i32) * s(18) + s(6) } else { 0 };
+                    let card_h = s(78) + extra_h;
+                    canvas.fill_round_rect(left as f32, y as f32, body_w as f32, card_h as f32, sf(9), theme.card_bg, 255);
+                    canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, body_w as f32 - 1.0, (card_h - 1) as f32, sf(9), 1.0, if is_exec && d.state == DownloadState::Completed { Rgb::new(0xF5, 0x9E, 0x0B) } else { theme.border }, 210);
                     let title_right = if is_exec { right - s(48) } else { right - s(10) };
                     draw_text_ellipsis(hdc, assets.font_ui_bold, &d.filename, RECT { left: left + s(10), top: y + s(6), right: title_right, bottom: y + s(24) }, theme.text_primary);
                     if is_exec {
@@ -529,6 +535,16 @@ pub fn paint_side_panel(
                             let w = if frac > 0.0 { (bar_w * frac).max(sf(6)) } else { bar_w };
                             canvas.fill_round_rect((left + s(10)) as f32, bar_y, w, sf(5), 2.5, Rgb::new(0xF4, 0x3F, 0x5E), if frac > 0.0 { 200 } else { 70 });
                         }
+                        _ if has_segs && d.total_bytes > 0 => {
+                            let tot_f = d.total_bytes as f32;
+                            for &(st, _en, dl) in &d.segments {
+                                let seg_x = (left + s(10)) as f32 + bar_w * (st as f32 / tot_f);
+                                let seg_w = bar_w * (dl as f32 / tot_f);
+                                if seg_w >= 1.0 {
+                                    canvas.fill_round_rect(seg_x, bar_y, seg_w, sf(5), 1.5, theme.accent, 255);
+                                }
+                            }
+                        }
                         _ if frac > 0.0 => {
                             canvas.fill_linear_gradient_round_rect((left + s(10)) as f32, bar_y, bar_w * frac, sf(5), 2.5, theme.accent, 255, theme.accent_secondary, 255, false);
                         }
@@ -540,12 +556,18 @@ pub fn paint_side_panel(
                     let del_left = right - s(52);
                     match d.state {
                         DownloadState::InProgress => {
-                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: by, right: left + s(88), bottom: by + bh }, tr(lang, "pause"), false, PanelAction::PauseDownload(d.id));
-                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(94), top: by, right: left + s(172), bottom: by + bh }, tr(lang, "cancel"), false, PanelAction::CancelDownload(d.id));
+                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: by, right: left + s(80), bottom: by + bh }, tr(lang, "pause"), false, PanelAction::PauseDownload(d.id));
+                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(86), top: by, right: left + s(156), bottom: by + bh }, tr(lang, "cancel"), false, PanelAction::CancelDownload(d.id));
+                            if has_segs {
+                                draw_pill(canvas, hdc, &mut hits, RECT { left: right - s(66), top: by, right: right - s(8), bottom: by + bh }, if expanded { "Hide" } else { "Details" }, expanded, PanelAction::ToggleDownloadDetails(d.id));
+                            }
                         }
                         DownloadState::Paused => {
-                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: by, right: left + s(88), bottom: by + bh }, tr(lang, "resume"), true, PanelAction::ResumeDownload(d.id));
-                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(94), top: by, right: left + s(172), bottom: by + bh }, tr(lang, "cancel"), false, PanelAction::CancelDownload(d.id));
+                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: by, right: left + s(80), bottom: by + bh }, tr(lang, "resume"), true, PanelAction::ResumeDownload(d.id));
+                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(86), top: by, right: left + s(156), bottom: by + bh }, tr(lang, "cancel"), false, PanelAction::CancelDownload(d.id));
+                            if has_segs {
+                                draw_pill(canvas, hdc, &mut hits, RECT { left: right - s(66), top: by, right: right - s(8), bottom: by + bh }, if expanded { "Hide" } else { "Details" }, expanded, PanelAction::ToggleDownloadDetails(d.id));
+                            }
                         }
                         DownloadState::Completed => {
                             let max_two = (del_left - s(6) - (left + s(10)) - s(6)).max(s(80));
@@ -561,7 +583,55 @@ pub fn paint_side_panel(
                             draw_pill(canvas, hdc, &mut hits, RECT { left: del_left, top: by, right: right - s(8), bottom: by + bh }, tr(lang, "delete"), false, PanelAction::RemoveDownload(d.id));
                         }
                     }
-                    y += s(86);
+
+                    if expanded {
+                        let mut sy = y + s(80);
+                        draw_text_ellipsis(
+                            hdc,
+                            assets.font_badge,
+                            &format!("Parallel segments ({})", d.segments.len()),
+                            RECT { left: left + s(10), top: sy, right: right - s(10), bottom: sy + s(14) },
+                            theme.text_muted,
+                        );
+                        sy += s(16);
+                        let seg_bar_left = left + s(38);
+                        let seg_bar_right = right - s(54);
+                        let seg_bar_w = (seg_bar_right - seg_bar_left).max(s(40)) as f32;
+                        for (idx, &(st, en, dl)) in d.segments.iter().take(max_rows).enumerate() {
+                            let len = en.saturating_sub(st).saturating_add(1).max(1);
+                            let pct = ((dl.min(len) as f32 / len as f32) * 100.0).clamp(0.0, 100.0);
+                            draw_text_ellipsis(
+                                hdc,
+                                assets.font_badge,
+                                &format!("#{}", idx + 1),
+                                RECT { left: left + s(10), top: sy, right: seg_bar_left - s(4), bottom: sy + s(15) },
+                                theme.text_muted,
+                            );
+                            let sb_y = (sy + s(5)) as f32;
+                            canvas.fill_round_rect(seg_bar_left as f32, sb_y, seg_bar_w, sf(5), 2.0, theme.border, 255);
+                            let fill_w = seg_bar_w * (pct / 100.0);
+                            if fill_w >= 1.0 {
+                                let col = if dl >= len {
+                                    Rgb::new(0x10, 0xB9, 0x81)
+                                } else if d.state == DownloadState::Paused {
+                                    Rgb::new(0xF5, 0x9E, 0x0B)
+                                } else {
+                                    theme.accent
+                                };
+                                canvas.fill_round_rect(seg_bar_left as f32, sb_y, fill_w, sf(5), 2.0, col, 255);
+                            }
+                            draw_text_ellipsis(
+                                hdc,
+                                assets.font_badge,
+                                &format!("{:.0}%", pct),
+                                RECT { left: seg_bar_right + s(6), top: sy, right: right - s(8), bottom: sy + s(15) },
+                                theme.text_primary,
+                            );
+                            sy += s(18);
+                        }
+                    }
+
+                    y += card_h + s(8);
                 }
             }
         }

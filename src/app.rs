@@ -142,6 +142,27 @@ enum AsyncResult {
     FilterListsUpdated { manual: bool, result: Result<crate::filter_compiler::ShieldMeta, String> },
     BookmarkFaviconLoaded { host: String, bytes: Vec<u8> },
     MediaDownloaded { id: u64, filename: String, url: String, result: Result<(std::path::PathBuf, usize), String> },
+    RegionCropDone {
+        purpose: crate::capture::CapturePurpose,
+        cropped: Option<(u32, u32, Vec<u8>)>,
+    },
+    FastDlProbed {
+        prompt_id: u64,
+        url: String,
+        target_path: std::path::PathBuf,
+        filename: String,
+        referer: Option<String>,
+        cookies: Option<String>,
+        proxy_port: Option<u16>,
+        probe: Result<crate::fast_dl::ProbeInfo, String>,
+    },
+    FastDlFinished {
+        id: u64,
+        filename: String,
+        url: String,
+        target_path: std::path::PathBuf,
+        outcome: crate::fast_dl::FastDlOutcome,
+    },
 }
 
 thread_local! {
@@ -248,6 +269,8 @@ pub struct App {
     tab_media: HashMap<u64, Vec<crate::media::DetectedMedia>>,
     media_jobs: HashMap<u64, Arc<crate::media::MediaJob>>,
     next_media_dl_id: u64,
+    fast_dl_jobs: HashMap<u64, Arc<crate::fast_dl::FastDlJob>>,
+    next_fast_dl_id: u64,
     pending_dl_retries: Vec<(u64, String, u64)>,
     last_dl_pill_mode: u8,
     collapsed_bm_folders: HashSet<String>,
@@ -399,8 +422,12 @@ impl App {
         let profiles = crate::profiles::ProfileStore::load(&storage.base_root);
         let history = HistoryStore::load(&storage.history_path());
         let downloads = DownloadStore::load(&storage.downloads_path());
+        if config.download_categorize {
+            crate::downloads::ensure_download_category_dirs(&config.effective_download_dir());
+        }
         let max_browser_dl_id = downloads.items.iter().map(|d| d.id).filter(|&id| id < 1_000_000).max().unwrap_or(0);
-        let max_media_dl_id = downloads.items.iter().map(|d| d.id).filter(|&id| id >= 1_000_000).max().unwrap_or(1_000_000);
+        let max_media_dl_id = downloads.items.iter().map(|d| d.id).filter(|&id| (1_000_000..crate::fast_dl::FAST_DL_ID_BASE).contains(&id)).max().unwrap_or(1_000_000);
+        let max_fast_dl_id = downloads.items.iter().map(|d| d.id).filter(|&id| id >= crate::fast_dl::FAST_DL_ID_BASE).max().unwrap_or(crate::fast_dl::FAST_DL_ID_BASE);
         let carbon = crate::carbon::CarbonStats::load(&storage.carbon_path());
         let passwords = PasswordVault::load(&storage.vault_path());
         let notes = NoteStore::load(&storage.notes_path());
@@ -672,6 +699,8 @@ impl App {
             tab_media: HashMap::new(),
             media_jobs: HashMap::new(),
             next_media_dl_id: max_media_dl_id.saturating_add(1),
+            fast_dl_jobs: HashMap::new(),
+            next_fast_dl_id: max_fast_dl_id.saturating_add(1),
             pending_dl_retries: Vec::new(),
             last_dl_pill_mode: 0,
             collapsed_bm_folders: HashSet::new(),
@@ -924,6 +953,214 @@ impl App {
                 let _ = InvalidateRect(Some(edit), None, true);
             }
         }
+    }
+
+    fn trigger_capture(&mut self, purpose: crate::capture::CapturePurpose) {
+        let active = self.tabs.active();
+        if is_internal_url(&active.url) {
+            self.show_toast("Open a web page first to capture or scan QR.", ToastKind::Info);
+            return;
+        }
+        let tab_id = active.id;
+        if purpose == crate::capture::CapturePurpose::ScreenshotFullPage {
+            self.show_toast("Capturing full page…", ToastKind::Info);
+        }
+        self.engine.capture_screenshot(tab_id, purpose);
+    }
+
+    fn handle_captured_png(&mut self, purpose: crate::capture::CapturePurpose, png_bytes: Vec<u8>) {
+        let bgra_res = crate::capture::decode_png_bgra(&png_bytes);
+        match purpose {
+            crate::capture::CapturePurpose::ScreenshotVisible
+            | crate::capture::CapturePurpose::ScreenshotFullPage => {
+                let prefix = if purpose == crate::capture::CapturePurpose::ScreenshotFullPage {
+                    "fullpage"
+                } else {
+                    "screenshot"
+                };
+                if let Ok((w, h, bgra)) = bgra_res {
+                    let _ = crate::capture::copy_bgra_to_clipboard(self.hwnd, w, h, &bgra);
+                }
+                match crate::capture::save_screenshot_png(&self.config.effective_download_dir(), &png_bytes, prefix) {
+                    Ok(path) => {
+                        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("screenshot.png");
+                        self.show_toast(&format!("Saved {name} & copied to clipboard"), ToastKind::Success);
+                    }
+                    Err(e) => self.show_toast(&format!("Screenshot save failed: {e}"), ToastKind::Error),
+                }
+            }
+            crate::capture::CapturePurpose::ScreenshotRegion => {
+                let (w, h, bgra) = match bgra_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.show_toast(&format!("Screenshot decode failed: {e}"), ToastKind::Error);
+                        return;
+                    }
+                };
+                let mut tl = POINT { x: self.layout.content.left, y: self.layout.content.top };
+                let mut br = POINT { x: self.layout.content.right, y: self.layout.content.bottom };
+                unsafe {
+                    let _ = ClientToScreen(self.hwnd, &mut tl);
+                    let _ = ClientToScreen(self.hwnd, &mut br);
+                }
+                let screen_rc = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+                let queue = Arc::clone(&self.async_queue);
+                let hwnd_raw = self.hwnd.0 as isize;
+                let res = crate::capture::open_region_select_overlay(
+                    self.hwnd,
+                    screen_rc,
+                    w,
+                    h,
+                    bgra,
+                    Box::new(move |cropped| {
+                        if let Ok(mut q) = queue.lock() {
+                            q.push_back(AsyncResult::RegionCropDone {
+                                purpose: crate::capture::CapturePurpose::ScreenshotRegion,
+                                cropped,
+                            });
+                        }
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_ASYNC_RESULT, WPARAM(0), LPARAM(0));
+                        }
+                    }),
+                );
+                if let Err(e) = res {
+                    self.show_toast(&e, ToastKind::Error);
+                }
+            }
+            crate::capture::CapturePurpose::QrScan => {
+                let (w, h, bgra) = match bgra_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.show_toast(&format!("QR scan decode failed: {e}"), ToastKind::Error);
+                        return;
+                    }
+                };
+                match crate::capture::decode_qr_from_bgra(w, h, &bgra) {
+                    Ok(found) if !found.is_empty() => {
+                        let content = found[0].clone();
+                        copy_to_clipboard(self.hwnd, &content);
+                        if content.starts_with("http://") || content.starts_with("https://") {
+                            let ok = confirm_dialog(
+                                self.hwnd,
+                                "QR Code Detected",
+                                &format!("Copied to clipboard:\n{content}\n\nOpen this URL in a new tab?"),
+                                "Open URL",
+                                "Close",
+                                false,
+                                self.theme,
+                                self.win_dpi,
+                            );
+                            if ok {
+                                self.open_new_tab(&content, self.tabs.active().is_private);
+                            }
+                        } else {
+                            self.show_toast(&format!("QR copied: {content}"), ToastKind::Success);
+                        }
+                    }
+                    Ok(_) => {
+                        self.show_toast("No QR code found in the current view.", ToastKind::Info);
+                    }
+                    Err(e) => self.show_toast(&format!("QR scan failed: {e}"), ToastKind::Error),
+                }
+            }
+        }
+    }
+
+    fn sync_fast_dl_progress(&mut self) {
+        if self.fast_dl_jobs.is_empty() {
+            return;
+        }
+        for (id, job) in &self.fast_dl_jobs {
+            let (state, received, total) = job.snapshot();
+            let segs = job.segments_snapshot();
+            if let Some(item) = self.downloads.items.iter().find(|d| d.id == *id) {
+                let filename = item.filename.clone();
+                let path = item.path.clone();
+                let url = item.url.clone();
+                self.downloads.add_or_update(*id, filename, path, url, received, total, state);
+            }
+            if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == *id) {
+                item.segments = segs;
+            }
+        }
+        self.sync_dl_pill_layout();
+    }
+
+    fn spawn_fast_dl(
+        &mut self,
+        dl_id: u64,
+        url: String,
+        target_path: std::path::PathBuf,
+        filename: String,
+        referer: Option<String>,
+        cookies: Option<String>,
+        proxy_port: Option<u16>,
+        probe: crate::fast_dl::ProbeInfo,
+        existing_meta: Option<crate::fast_dl::FastDlMeta>,
+    ) {
+        let initial_recv = existing_meta
+            .as_ref()
+            .map(|m| m.segments.iter().map(|s| s.downloaded).sum())
+            .unwrap_or(0);
+        let total = probe.total_bytes;
+        let path_str = target_path.to_string_lossy().to_string();
+        self.downloads.add_or_update(
+            dl_id,
+            filename.clone(),
+            path_str,
+            url.clone(),
+            initial_recv.min(i64::MAX as u64) as i64,
+            total.min(i64::MAX as u64) as i64,
+            crate::downloads::DownloadState::InProgress,
+        );
+        let _ = self.downloads.save(&self.storage.downloads_path());
+        if existing_meta.is_none() && (!self.panel_open || self.panel_tab != PanelTab::Downloads) {
+            self.panel_open = true;
+            self.panel_tab = PanelTab::Downloads;
+            self.update_layout();
+        }
+        self.sync_dl_pill_layout();
+        self.invalidate();
+
+        let job = Arc::new(crate::fast_dl::FastDlJob::new(initial_recv, total));
+        self.fast_dl_jobs.insert(dl_id, Arc::clone(&job));
+
+        let req = crate::fast_dl::FastDlRequest {
+            url: url.clone(),
+            target_path: target_path.clone(),
+            filename: filename.clone(),
+            cookies,
+            referer,
+            user_agent: None,
+            proxy_port,
+            num_connections: (self.config.fast_dl_connections.clamp(1, 16)) as usize,
+            speed_limit_kbps: self.config.fast_dl_speed_limit_kbps,
+            probe,
+            existing_meta,
+        };
+        let queue = Arc::clone(&self.async_queue);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let outcome = crate::fast_dl::run_fast_download(req, job);
+            if let Ok(mut q) = queue.lock() {
+                q.push_back(AsyncResult::FastDlFinished {
+                    id: dl_id,
+                    filename,
+                    url,
+                    target_path,
+                    outcome,
+                });
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_ASYNC_RESULT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 
     fn sync_media_job_progress(&mut self) {
@@ -3054,6 +3291,22 @@ impl App {
                 self.engine.set_ask_download_location(self.config.ask_download_location);
                 let _ = self.config.save(&self.storage);
             }
+            PageAction::ToggleDownloadCategorize => {
+                self.config.download_categorize = !self.config.download_categorize;
+                self.engine.set_download_categorize(self.config.download_categorize);
+                if self.config.download_categorize {
+                    crate::downloads::ensure_download_category_dirs(&self.config.effective_download_dir());
+                }
+                let _ = self.config.save(&self.storage);
+            }
+            PageAction::SetFastDlConnections(n) => {
+                self.config.fast_dl_connections = n.clamp(1, 16);
+                let _ = self.config.save(&self.storage);
+            }
+            PageAction::SetFastDlSpeedLimit(kbps) => {
+                self.config.fast_dl_speed_limit_kbps = kbps;
+                let _ = self.config.save(&self.storage);
+            }
             PageAction::ToggleAdBlock => { self.config.adblock_enabled = !self.config.adblock_enabled; self.engine.set_adblock_enabled(self.config.adblock_enabled); let _ = self.config.save(&self.storage); }
             PageAction::ToggleCosmeticAdBlock => { self.config.cosmetic_adblock = !self.config.cosmetic_adblock; self.engine.set_cosmetic_enabled(self.config.cosmetic_adblock); let _ = self.config.save(&self.storage); }
             PageAction::ToggleEasyList => {
@@ -3628,6 +3881,10 @@ impl App {
             match action {
                 ShortcutAction::ToggleFullscreen => self.toggle_fullscreen(),
                 ShortcutAction::ToggleDevTools => self.open_devtools_themed(self.tabs.active().id),
+                ShortcutAction::ScreenshotVisible => self.trigger_capture(crate::capture::CapturePurpose::ScreenshotVisible),
+                ShortcutAction::ScreenshotFullPage => self.trigger_capture(crate::capture::CapturePurpose::ScreenshotFullPage),
+                ShortcutAction::ScreenshotRegion => self.trigger_capture(crate::capture::CapturePurpose::ScreenshotRegion),
+                ShortcutAction::ScanQrCode => self.trigger_capture(crate::capture::CapturePurpose::QrScan),
                 ShortcutAction::ReloadPage => {
                     if !is_internal_url(&self.tabs.active().url) {
                         self.tabs.active_mut().is_loading = true;
@@ -3841,6 +4098,134 @@ impl App {
                         }
                         self.host_favicons.insert(host, img);
                     }
+                }
+                AsyncResult::RegionCropDone { purpose, cropped } => {
+                    let Some((w, h, bgra)) = cropped else {
+                        return;
+                    };
+                    if purpose == crate::capture::CapturePurpose::ScreenshotRegion {
+                        let _ = crate::capture::copy_bgra_to_clipboard(self.hwnd, w, h, &bgra);
+                        match crate::capture::encode_bgra_to_png(w, h, &bgra)
+                            .and_then(|png| crate::capture::save_screenshot_png(&self.config.effective_download_dir(), &png, "region"))
+                        {
+                            Ok(path) => {
+                                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("region.png");
+                                self.show_toast(&format!("Saved {name} & copied to clipboard"), ToastKind::Success);
+                            }
+                            Err(e) => self.show_toast(&format!("Region screenshot failed: {e}"), ToastKind::Error),
+                        }
+                    }
+                }
+                AsyncResult::FastDlProbed {
+                    prompt_id,
+                    url,
+                    target_path,
+                    filename,
+                    referer,
+                    cookies,
+                    proxy_port,
+                    probe,
+                } => {
+                    match probe {
+                        Ok(info) if info.is_acceleratable() => {
+                            self.engine.resolve_fast_dl_probe(prompt_id, true);
+                            let dl_id = self.next_fast_dl_id;
+                            self.next_fast_dl_id = self.next_fast_dl_id.saturating_add(1);
+                            self.spawn_fast_dl(
+                                dl_id,
+                                url,
+                                target_path,
+                                filename,
+                                referer,
+                                cookies,
+                                proxy_port,
+                                info,
+                                None,
+                            );
+                        }
+                        _ => {
+                            self.engine.resolve_fast_dl_probe(prompt_id, false);
+                        }
+                    }
+                }
+                AsyncResult::FastDlFinished {
+                    id,
+                    filename,
+                    url,
+                    target_path,
+                    outcome,
+                } => {
+                    self.fast_dl_jobs.remove(&id);
+                    let path_str = target_path.to_string_lossy().to_string();
+                    match outcome {
+                        crate::fast_dl::FastDlOutcome::Completed { total_bytes, .. } => {
+                            self.downloads.add_or_update(
+                                id,
+                                filename.clone(),
+                                path_str,
+                                url,
+                                total_bytes as i64,
+                                total_bytes as i64,
+                                crate::downloads::DownloadState::Completed,
+                            );
+                            let _ = self.downloads.save(&self.storage.downloads_path());
+                            let msg = format!(
+                                "Saved {} ({})",
+                                filename,
+                                crate::downloads::format_bytes(total_bytes as i64)
+                            );
+                            self.show_toast(&msg, ToastKind::Success);
+                            if self.config.windows_notifications {
+                                crate::notify::show_windows_notification(
+                                    self.hwnd,
+                                    "Download completed",
+                                    &msg,
+                                );
+                            }
+                        }
+                        crate::fast_dl::FastDlOutcome::Paused { received, total_bytes } => {
+                            self.downloads.add_or_update(
+                                id,
+                                filename,
+                                path_str,
+                                url,
+                                received as i64,
+                                total_bytes as i64,
+                                crate::downloads::DownloadState::Paused,
+                            );
+                            let _ = self.downloads.save(&self.storage.downloads_path());
+                        }
+                        crate::fast_dl::FastDlOutcome::Canceled => {
+                            self.downloads.add_or_update(
+                                id,
+                                filename,
+                                path_str,
+                                url,
+                                0,
+                                0,
+                                crate::downloads::DownloadState::Canceled,
+                            );
+                            let _ = self.downloads.save(&self.storage.downloads_path());
+                        }
+                        crate::fast_dl::FastDlOutcome::Failed {
+                            error,
+                            received,
+                            total_bytes,
+                        } => {
+                            self.downloads.add_or_update(
+                                id,
+                                filename,
+                                path_str,
+                                url,
+                                received as i64,
+                                total_bytes as i64,
+                                crate::downloads::DownloadState::Interrupted,
+                            );
+                            let _ = self.downloads.save(&self.storage.downloads_path());
+                            self.show_toast(&format!("Download failed: {error}"), ToastKind::Error);
+                        }
+                    }
+                    self.sync_dl_pill_layout();
                 }
                 AsyncResult::MediaDownloaded { id, filename, url, result } => {
                     let was_canceled = self.media_jobs.remove(&id).map(|j| j.is_canceled()).unwrap_or(false);
@@ -4188,9 +4573,19 @@ impl App {
                             &format!("{} ({})", disp_name, crate::downloads::format_bytes(received.max(total))),
                         );
                     }
-                    if !self.panel_open && prev_state.is_none() && state == crate::downloads::DownloadState::InProgress { self.panel_open = true; self.panel_tab = PanelTab::Downloads; self.update_layout(); }
+                    if prev_state.is_none() && state == crate::downloads::DownloadState::InProgress && (!self.panel_open || self.panel_tab != PanelTab::Downloads) {
+                        self.panel_open = true;
+                        self.panel_tab = PanelTab::Downloads;
+                        self.update_layout();
+                    }
                     self.sync_dl_pill_layout();
                     need_paint = true;
+                }
+                WebViewEvent::ScreenshotCaptured { tab_id: _, purpose, result } => {
+                    match result {
+                        Ok(png_bytes) => self.handle_captured_png(purpose, png_bytes),
+                        Err(e) => self.show_toast(&e, ToastKind::Error),
+                    }
                 }
                 WebViewEvent::AskDownloadPath { prompt_id, suggested_name } => {
                     let chosen = pick_save_file(
@@ -4200,6 +4595,47 @@ impl App {
                         &suggested_name,
                     );
                     self.engine.complete_download_prompt(prompt_id, chosen);
+                }
+                WebViewEvent::StartFastDlProbe {
+                    prompt_id,
+                    url,
+                    target_path,
+                    filename,
+                    referer,
+                    cookies,
+                } => {
+                    let proxy_port = self.vpn.proxy_port();
+                    let queue = Arc::clone(&self.async_queue);
+                    let hwnd_raw = self.hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let probe = crate::fast_dl::probe_url(
+                            &url,
+                            cookies.as_deref(),
+                            referer.as_deref(),
+                            None,
+                            proxy_port,
+                        );
+                        if let Ok(mut q) = queue.lock() {
+                            q.push_back(AsyncResult::FastDlProbed {
+                                prompt_id,
+                                url,
+                                target_path,
+                                filename,
+                                referer,
+                                cookies,
+                                proxy_port,
+                                probe,
+                            });
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut _)),
+                                WM_APP_ASYNC_RESULT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
                 }
                 WebViewEvent::ScriptResult { tab_id, tag, json_result } => { self.handle_script_result(tab_id, tag, &json_result); need_paint = true; }
                 WebViewEvent::AcceleratorKey { vk, ctrl, shift, alt } => self.handle_shortcut(vk, ctrl, shift, alt),
@@ -4366,7 +4802,15 @@ impl App {
             PanelAction::RemoveHistory(i) => { self.history.remove(i); let _ = self.history.save(&self.storage.history_path()); }
             PanelAction::ClearHistory => { self.history.clear(); let _ = self.history.save(&self.storage.history_path()); }
             PanelAction::PauseDownload(id) => {
-                if let Some(job) = self.media_jobs.get(&id) {
+                if let Some(job) = self.fast_dl_jobs.get(&id) {
+                    job.pause();
+                    if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == id) {
+                        item.state = crate::downloads::DownloadState::Paused;
+                    }
+                    let _ = self.downloads.save(&self.storage.downloads_path());
+                    self.sync_dl_pill_layout();
+                    self.invalidate();
+                } else if let Some(job) = self.media_jobs.get(&id) {
                     job.pause();
                     if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == id) {
                         item.state = crate::downloads::DownloadState::Paused;
@@ -4379,6 +4823,30 @@ impl App {
                 }
             }
             PanelAction::ResumeDownload(id) => {
+                if let Some(item) = self.downloads.items.iter().find(|d| d.id == id).cloned() {
+                    if let Some(meta) = crate::fast_dl::load_meta(std::path::Path::new(&item.path)) {
+                        let proxy_port = self.vpn.proxy_port();
+                        let info = crate::fast_dl::ProbeInfo {
+                            total_bytes: meta.total_bytes,
+                            supports_ranges: true,
+                            etag: meta.etag.clone(),
+                            last_modified: meta.last_modified.clone(),
+                        };
+                        self.spawn_fast_dl(
+                            id,
+                            meta.url.clone(),
+                            std::path::PathBuf::from(&item.path),
+                            item.filename.clone(),
+                            None,
+                            None,
+                            proxy_port,
+                            info,
+                            Some(meta),
+                        );
+                        self.invalidate();
+                        return;
+                    }
+                }
                 if let Some(job) = self.media_jobs.get(&id) {
                     job.resume();
                     if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == id) {
@@ -4392,7 +4860,23 @@ impl App {
                 }
             }
             PanelAction::CancelDownload(id) => {
-                if let Some(job) = self.media_jobs.get(&id) {
+                if let Some(job) = self.fast_dl_jobs.remove(&id) {
+                    job.cancel();
+                    if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == id) {
+                        item.state = crate::downloads::DownloadState::Canceled;
+                    }
+                    let _ = self.downloads.save(&self.storage.downloads_path());
+                    self.sync_dl_pill_layout();
+                    self.invalidate();
+                } else if id >= crate::fast_dl::FAST_DL_ID_BASE {
+                    if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == id) {
+                        crate::fast_dl::cleanup_temp_files(std::path::Path::new(&item.path));
+                        item.state = crate::downloads::DownloadState::Canceled;
+                    }
+                    let _ = self.downloads.save(&self.storage.downloads_path());
+                    self.sync_dl_pill_layout();
+                    self.invalidate();
+                } else if let Some(job) = self.media_jobs.get(&id) {
                     job.cancel();
                     if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == id) {
                         item.state = crate::downloads::DownloadState::Interrupted;
@@ -4409,10 +4893,52 @@ impl App {
                     self.invalidate();
                 }
             }
+            PanelAction::ToggleDownloadDetails(id) => {
+                if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == id) {
+                    item.show_details = !item.show_details;
+                }
+                self.invalidate();
+            }
             PanelAction::RetryDownload(id) => {
                 let info = self.downloads.items.iter().find(|d| d.id == id).map(|d| (d.url.clone(), d.filename.clone()));
                 if let Some((url, filename)) = info {
                     if !url.is_empty() {
+                        if id >= crate::fast_dl::FAST_DL_ID_BASE {
+                            let existing_path = self.downloads.items.iter().find(|d| d.id == id).map(|d| d.path.clone()).unwrap_or_default();
+                            if !existing_path.is_empty() {
+                                if let Some(meta) = crate::fast_dl::load_meta(std::path::Path::new(&existing_path)) {
+                                    let proxy_port = self.vpn.proxy_port();
+                                    let info = crate::fast_dl::ProbeInfo {
+                                        total_bytes: meta.total_bytes,
+                                        supports_ranges: true,
+                                        etag: meta.etag.clone(),
+                                        last_modified: meta.last_modified.clone(),
+                                    };
+                                    self.spawn_fast_dl(
+                                        id,
+                                        meta.url.clone(),
+                                        std::path::PathBuf::from(&existing_path),
+                                        filename,
+                                        None,
+                                        None,
+                                        proxy_port,
+                                        info,
+                                        Some(meta),
+                                    );
+                                    self.invalidate();
+                                    return;
+                                }
+                            }
+                            let (tid, is_priv, is_internal) = {
+                                let t = self.tabs.active();
+                                (t.id, t.is_private, is_internal_url(&t.url))
+                            };
+                            self.pending_dl_retries.retain(|(old_id, _, _)| *old_id != id);
+                            self.pending_dl_retries.push((id, url.clone(), crate::downloads::now_millis_epoch()));
+                            self.show_toast(&format!("Retrying {}...", filename), ToastKind::Info);
+                            self.engine.open_url(tid, &url, is_priv, self.layout.content, !is_internal);
+                            return;
+                        }
                         if id >= 1_000_000 {
                             self.downloads.remove(id);
                             let dl_id = self.next_media_dl_id;
@@ -4456,6 +4982,14 @@ impl App {
                 }
             }
             PanelAction::RemoveDownload(id) => {
+                if let Some(job) = self.fast_dl_jobs.remove(&id) {
+                    job.cancel();
+                }
+                if let Some(item) = self.downloads.items.iter().find(|d| d.id == id) {
+                    if item.id >= crate::fast_dl::FAST_DL_ID_BASE && item.state != crate::downloads::DownloadState::Completed {
+                        crate::fast_dl::cleanup_temp_files(std::path::Path::new(&item.path));
+                    }
+                }
                 if let Some(job) = self.media_jobs.remove(&id) {
                     job.cancel();
                 }
@@ -6586,6 +7120,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     app.last_vpn_traffic = traffic;
                     app.invalidate();
                 }
+                let mut dl_dirty = false;
+                if !app.media_jobs.is_empty() {
+                    app.sync_media_job_progress();
+                    dl_dirty = true;
+                }
+                if !app.fast_dl_jobs.is_empty() {
+                    app.sync_fast_dl_progress();
+                    dl_dirty = true;
+                }
+                if dl_dirty {
+                    app.invalidate();
+                }
                 return LRESULT(0);
             }
             if wparam.0 == TIMER_TOUR_ANIM {
@@ -6680,10 +7226,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 if app.config.memory_limit_mb > 0 && app.engine.memory_usage_mb().1 > app.config.memory_limit_mb as f64 {
                     app.douse_other_tabs_now();
-                    need_paint = true;
-                }
-                if !app.media_jobs.is_empty() {
-                    app.sync_media_job_progress();
                     need_paint = true;
                 }
                 if need_paint { app.invalidate(); }

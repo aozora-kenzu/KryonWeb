@@ -14,8 +14,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment, ICoreWebView2Environment5, ICoreWebView2Environment10,
     ICoreWebView2EnvironmentOptions,
     ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2Profile7,
-    ICoreWebView2WebResourceRequestedEventHandler, ICoreWebView2_11, ICoreWebView2_13,
-    ICoreWebView2_15, ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
+    ICoreWebView2WebResourceRequestedEventHandler,
+    ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
+    ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_19,
     COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_COLOR,
     COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
@@ -37,7 +38,7 @@ use webview2_com::{
     CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    FaviconChangedEventHandler, GetFaviconCompletedHandler,
+    FaviconChangedEventHandler, GetCookiesCompletedHandler, GetFaviconCompletedHandler,
     HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
@@ -150,6 +151,14 @@ pub enum WebViewEvent {
         prompt_id: u64,
         suggested_name: String,
     },
+    StartFastDlProbe {
+        prompt_id: u64,
+        url: String,
+        target_path: std::path::PathBuf,
+        filename: String,
+        referer: Option<String>,
+        cookies: Option<String>,
+    },
     ScriptResult {
         tab_id: u64,
         tag: ScriptTag,
@@ -170,6 +179,12 @@ pub enum WebViewEvent {
     PreviewCaptured {
         tab_id: u64,
         png_bytes: Vec<u8>,
+    },
+    ScreenshotCaptured {
+        #[allow(dead_code)]
+        tab_id: u64,
+        purpose: crate::capture::CapturePurpose,
+        result: Result<Vec<u8>, String>,
     },
     InstallStoreExtension {
         tab_id: u64,
@@ -253,6 +268,7 @@ pub struct EngineConfig {
     pub force_smooth_animations: bool,
     pub reduced_motion: bool,
     pub download_folder: String,
+    pub download_categorize: bool,
     pub doh_provider: String,
     pub custom_doh_url: String,
     pub vpn_proxy_port: Option<u16>,
@@ -278,6 +294,7 @@ impl EngineConfig {
             force_smooth_animations: cfg.force_smooth_animations,
             reduced_motion: cfg.reduced_motion,
             download_folder: cfg.effective_download_dir().to_string_lossy().to_string(),
+            download_categorize: cfg.download_categorize,
             doh_provider: cfg.doh_provider.clone(),
             custom_doh_url: cfg.custom_doh_url.clone(),
             vpn_proxy_port: None,
@@ -584,6 +601,7 @@ pub struct WebViewManager {
     motion_prefs: Rc<RefCell<(bool, bool)>>,
     shortcut_map: Rc<RefCell<crate::shortcuts::ShortcutMap>>,
     download_folder: Rc<RefCell<String>>,
+    download_categorize: Rc<RefCell<bool>>,
     doh_provider: String,
     custom_doh_url: String,
     vpn_proxy_port: Option<u16>,
@@ -641,6 +659,7 @@ impl WebViewManager {
             motion_prefs: Rc::new(RefCell::new((cfg.force_smooth_animations, cfg.reduced_motion))),
             shortcut_map: Rc::new(RefCell::new(crate::shortcuts::ShortcutMap::default())),
             download_folder: Rc::new(RefCell::new(cfg.download_folder)),
+            download_categorize: Rc::new(RefCell::new(cfg.download_categorize)),
             doh_provider: cfg.doh_provider,
             custom_doh_url: cfg.custom_doh_url,
             vpn_proxy_port: cfg.vpn_proxy_port,
@@ -866,6 +885,34 @@ impl WebViewManager {
                     let target_w = HSTRING::from(path.as_os_str());
                     let _ = prompt.args.SetResultFilePath(&target_w);
                     if let Ok(op) = prompt.args.DownloadOperation() {
+                        let mut dl_uri = String::new();
+                        let mut uri_pw = PWSTR::null();
+                        if op.Uri(&mut uri_pw).is_ok() {
+                            dl_uri = pwstr_to_string(uri_pw);
+                        }
+                        if crate::fast_dl::is_eligible_url(&dl_uri) {
+                            let filename = Path::new(&path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("download.bin")
+                                .to_string();
+                            self.pending_download_prompts
+                                .borrow_mut()
+                                .insert(prompt_id, prompt);
+                            push_event(
+                                &self.events,
+                                self.hwnd,
+                                WebViewEvent::StartFastDlProbe {
+                                    prompt_id,
+                                    url: dl_uri,
+                                    target_path: path,
+                                    filename,
+                                    referer: None,
+                                    cookies: None,
+                                },
+                            );
+                            return;
+                        }
                         attach_download_operation(
                             self.hwnd,
                             &op,
@@ -878,6 +925,26 @@ impl WebViewManager {
                 None => {
                     let _ = prompt.args.SetCancel(true);
                 }
+            }
+            let _ = prompt.deferral.Complete();
+        }
+    }
+
+    pub fn resolve_fast_dl_probe(&self, prompt_id: u64, accelerate: bool) {
+        let Some(prompt) = self.pending_download_prompts.borrow_mut().remove(&prompt_id) else {
+            return;
+        };
+        unsafe {
+            if accelerate {
+                let _ = prompt.args.SetCancel(true);
+            } else if let Ok(op) = prompt.args.DownloadOperation() {
+                attach_download_operation(
+                    self.hwnd,
+                    &op,
+                    &self.downloads,
+                    &self.next_download_id,
+                    &self.events,
+                );
             }
             let _ = prompt.deferral.Complete();
         }
@@ -945,6 +1012,10 @@ impl WebViewManager {
 
     pub fn set_download_folder(&self, folder: String) {
         *self.download_folder.borrow_mut() = folder;
+    }
+
+    pub fn set_download_categorize(&self, enabled: bool) {
+        *self.download_categorize.borrow_mut() = enabled;
     }
 
     pub fn set_zoom(&self, tab_id: u64, factor: f64) {
@@ -1338,6 +1409,116 @@ impl WebViewManager {
             }
         }
         None
+    }
+
+    pub fn capture_screenshot(&self, tab_id: u64, purpose: crate::capture::CapturePurpose) {
+        let map = self.controllers.borrow();
+        let Some(tc) = map.get(&tab_id) else {
+            return;
+        };
+        let events = Rc::clone(&self.events);
+        let hwnd = self.hwnd;
+
+        if purpose == crate::capture::CapturePurpose::ScreenshotFullPage {
+            let params = HSTRING::from(
+                serde_json::json!({
+                    "format": "png",
+                    "captureBeyondViewport": true,
+                    "fromSurface": true
+                })
+                .to_string(),
+            );
+            let cb = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json_res| {
+                let result = if let Err(e) = hr {
+                    Err(format!("Full-page capture failed: {e}"))
+                } else {
+                    let raw = json_res.to_string();
+                    serde_json::from_str::<serde_json::Value>(&raw)
+                        .ok()
+                        .and_then(|v| v.get("data").and_then(|d| d.as_str()).map(str::to_string))
+                        .ok_or_else(|| "Full-page capture returned empty image data".to_string())
+                        .and_then(|b64| crate::crypto::base64_decode(&b64))
+                };
+                push_event(
+                    &events,
+                    hwnd,
+                    WebViewEvent::ScreenshotCaptured {
+                        tab_id,
+                        purpose,
+                        result,
+                    },
+                );
+                Ok(())
+            }));
+            unsafe {
+                let _ = tc.webview.CallDevToolsProtocolMethod(w!("Page.captureScreenshot"), &params, &cb);
+            }
+            return;
+        }
+
+        let Some(stream) = (unsafe { SHCreateMemStream(None) }) else {
+            push_event(
+                &events,
+                hwnd,
+                WebViewEvent::ScreenshotCaptured {
+                    tab_id,
+                    purpose,
+                    result: Err("Failed to allocate capture stream".to_string()),
+                },
+            );
+            return;
+        };
+        let stream_read = stream.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+            let result = if let Err(e) = hr {
+                Err(format!("Capture failed: {e}"))
+            } else {
+                unsafe {
+                    let _ = stream_read.Seek(0, STREAM_SEEK_SET, None);
+                }
+                let mut png_bytes = Vec::new();
+                let mut chunk = [0u8; 32768];
+                loop {
+                    let mut read: u32 = 0;
+                    let status = unsafe {
+                        stream_read.Read(
+                            chunk.as_mut_ptr() as *mut _,
+                            chunk.len() as u32,
+                            Some(&mut read),
+                        )
+                    };
+                    if status.is_err() || read == 0 {
+                        break;
+                    }
+                    png_bytes.extend_from_slice(&chunk[..read as usize]);
+                    if png_bytes.len() > 32 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                if png_bytes.is_empty() {
+                    Err("Captured image was empty".to_string())
+                } else {
+                    Ok(png_bytes)
+                }
+            };
+            push_event(
+                &events,
+                hwnd,
+                WebViewEvent::ScreenshotCaptured {
+                    tab_id,
+                    purpose,
+                    result,
+                },
+            );
+            Ok(())
+        }));
+        unsafe {
+            let _ = tc.webview.CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &handler,
+            );
+        }
     }
 
     pub fn capture_tab_preview(&self, tab_id: u64) {
@@ -2086,6 +2267,7 @@ impl WebViewManager {
         let https_bypass_hosts = Rc::clone(&self.https_bypass_hosts);
         let pending_https_upgrades = Rc::clone(&self.pending_https_upgrades);
         let dl_folder = Rc::clone(&self.download_folder);
+        let dl_categorize = Rc::clone(&self.download_categorize);
         let windows_notifications = Rc::clone(&self.windows_notifications);
         let extensions_enabled = self.extensions_enabled;
         let ext_sync = Rc::clone(&self.ext_sync);
@@ -2199,6 +2381,7 @@ impl WebViewManager {
                     &pending_download_prompts,
                     &next_dl_prompt_id,
                     &dl_folder,
+                    &dl_categorize,
                     &cosmetic_enabled,
                     &anti_adblock_enabled,
                     &darken_websites,
@@ -2805,6 +2988,7 @@ fn attach_handlers(
     pending_download_prompts: &Rc<RefCell<HashMap<u64, PendingDownloadPrompt>>>,
     next_dl_prompt_id: &Rc<RefCell<u64>>,
     download_folder: &Rc<RefCell<String>>,
+    download_categorize: &Rc<RefCell<bool>>,
     cosmetic_enabled: &Rc<RefCell<bool>>,
     anti_adblock_enabled: &Rc<RefCell<bool>>,
     darken_websites: &Rc<RefCell<bool>>,
@@ -3240,6 +3424,8 @@ fn attach_handlers(
         let pending_download_prompts = Rc::clone(pending_download_prompts);
         let next_dl_prompt_id = Rc::clone(next_dl_prompt_id);
         let dl_dir_ref = Rc::clone(download_folder);
+        let dl_cat_ref = Rc::clone(download_categorize);
+        let wv_for_dl = webview.clone();
         let h = DownloadStartingEventHandler::create(Box::new(move |_sender, args| {
             let Some(args) = args else { return Ok(()) };
             let dl_dir = dl_dir_ref.borrow().clone();
@@ -3322,10 +3508,115 @@ fn attach_handlers(
                 }
                 if !dl_dir.is_empty() && !orig_str.is_empty() {
                     if let Some(fname) = Path::new(&orig_str).file_name() {
-                        let _ = std::fs::create_dir_all(&dl_dir);
-                        let target = Path::new(&dl_dir).join(fname);
+                        let filename = fname.to_string_lossy().to_string();
+                        let target = if *dl_cat_ref.borrow() {
+                            crate::downloads::categorized_target_path(Path::new(&dl_dir), &filename)
+                        } else {
+                            let _ = std::fs::create_dir_all(&dl_dir);
+                            Path::new(&dl_dir).join(fname)
+                        };
                         let target_w = HSTRING::from(target.as_os_str());
                         let _ = args.SetResultFilePath(&target_w);
+
+                        if crate::fast_dl::is_eligible_url(&dl_uri) {
+                            if let Ok(deferral) = args.GetDeferral() {
+                                let prompt_id = {
+                                    let mut n = next_dl_prompt_id.borrow_mut();
+                                    let id = *n;
+                                    *n += 1;
+                                    id
+                                };
+                                let mut ref_pw = PWSTR::null();
+                                let referer = if wv_for_dl.Source(&mut ref_pw).is_ok() {
+                                    let s = pwstr_to_string(ref_pw);
+                                    if s.starts_with("http://") || s.starts_with("https://") {
+                                        Some(s)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                pending_download_prompts.borrow_mut().insert(
+                                    prompt_id,
+                                    PendingDownloadPrompt {
+                                        args: args.clone(),
+                                        deferral,
+                                    },
+                                );
+                                let ev_cb = Rc::clone(&events);
+                                let url_cb = dl_uri.clone();
+                                let target_cb = target.clone();
+                                let fn_cb = filename.clone();
+                                let ref_cb = referer.clone();
+                                let mut dispatched = false;
+                                if let Ok(wv2) = wv_for_dl.cast::<ICoreWebView2_2>() {
+                                    if let Ok(mgr) = wv2.CookieManager() {
+                                        let url_w = HSTRING::from(&dl_uri);
+                                        let ch = GetCookiesCompletedHandler::create(Box::new(
+                                            move |hr, list_opt| {
+                                                let cookies = if hr.is_ok() {
+                                                    list_opt.and_then(|list| {
+                                                        let mut count = 0u32;
+                                                        if list.Count(&mut count).is_err() || count == 0 {
+                                                            return None;
+                                                        }
+                                                        let mut pairs = Vec::with_capacity(count as usize);
+                                                        for i in 0..count {
+                                                            if let Ok(c) = list.GetValueAtIndex(i) {
+                                                                let mut npw = PWSTR::null();
+                                                                let mut vpw = PWSTR::null();
+                                                                if c.Name(&mut npw).is_ok() && c.Value(&mut vpw).is_ok() {
+                                                                    let n = pwstr_to_string(npw);
+                                                                    let v = pwstr_to_string(vpw);
+                                                                    if !n.is_empty() {
+                                                                        pairs.push(format!("{n}={v}"));
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if pairs.is_empty() { None } else { Some(pairs.join("; ")) }
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                push_event(
+                                                    &ev_cb,
+                                                    hwnd,
+                                                    WebViewEvent::StartFastDlProbe {
+                                                        prompt_id,
+                                                        url: url_cb.clone(),
+                                                        target_path: target_cb.clone(),
+                                                        filename: fn_cb.clone(),
+                                                        referer: ref_cb.clone(),
+                                                        cookies,
+                                                    },
+                                                );
+                                                Ok(())
+                                            },
+                                        ));
+                                        if mgr.GetCookies(&url_w, &ch).is_ok() {
+                                            dispatched = true;
+                                        }
+                                    }
+                                }
+                                if !dispatched {
+                                    push_event(
+                                        &events,
+                                        hwnd,
+                                        WebViewEvent::StartFastDlProbe {
+                                            prompt_id,
+                                            url: dl_uri,
+                                            target_path: target,
+                                            filename,
+                                            referer,
+                                            cookies: None,
+                                        },
+                                    );
+                                }
+                                return Ok(());
+                            }
+                        }
                     }
                 }
                 attach_download_operation(hwnd, &op, &downloads, &next_download_id, &events);

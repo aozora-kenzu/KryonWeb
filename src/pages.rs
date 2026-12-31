@@ -94,6 +94,9 @@ pub enum PageAction {
     OpenEmberTab,
     ChangeDownloadFolder,
     ToggleAskDownloadLocation,
+    ToggleDownloadCategorize,
+    SetFastDlConnections(u8),
+    SetFastDlSpeedLimit(u32),
     ToggleAdBlock,
     ToggleCosmeticAdBlock,
     ToggleEasyList,
@@ -1009,7 +1012,52 @@ pub fn paint_settings_page(
             draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(96), top: y + s(10), right, bottom: y + s(42) }, tr(lang, "change_btn"), PageAction::ChangeDownloadFolder);
             y += s(62); divider(y); y += s(6);
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "ask_download_loc"), tr(lang, "ask_download_loc_desc"), config.ask_download_location, PageAction::ToggleAskDownloadLocation);
-            y += s(66);
+            y += s(62); divider(y); y += s(6);
+            draw_toggle_row(
+                canvas,
+                hdc,
+                &mut hits,
+                y,
+                "Auto-categorize downloads",
+                "Sort into Compressed, Documents, Music, Programs, and Video folders",
+                config.download_categorize,
+                PageAction::ToggleDownloadCategorize,
+            );
+            y += s(62); divider(y); y += s(10);
+            let conn = config.fast_dl_connections.clamp(1, 16);
+            draw_segmented_row(
+                canvas,
+                hdc,
+                &mut hits,
+                &mut y,
+                "Parallel connections",
+                "Multi-connection segments for large HTTP/HTTPS downloads (>= 2 MB)",
+                &[
+                    ("2", conn == 2, PageAction::SetFastDlConnections(2)),
+                    ("4", conn == 4, PageAction::SetFastDlConnections(4)),
+                    ("6", conn == 6, PageAction::SetFastDlConnections(6)),
+                    ("8", conn == 8, PageAction::SetFastDlConnections(8)),
+                    ("16", conn == 16, PageAction::SetFastDlConnections(16)),
+                ],
+            );
+            divider(y); y += s(10);
+            let spd = config.fast_dl_speed_limit_kbps;
+            draw_segmented_row(
+                canvas,
+                hdc,
+                &mut hits,
+                &mut y,
+                "Speed limit",
+                "Throttle accelerated downloads (Off = unlimited speed)",
+                &[
+                    ("Off", spd == 0, PageAction::SetFastDlSpeedLimit(0)),
+                    ("512 KB/s", spd == 512, PageAction::SetFastDlSpeedLimit(512)),
+                    ("2 MB/s", spd == 2048, PageAction::SetFastDlSpeedLimit(2048)),
+                    ("5 MB/s", spd == 5120, PageAction::SetFastDlSpeedLimit(5120)),
+                    ("10 MB/s", spd == 10240, PageAction::SetFastDlSpeedLimit(10240)),
+                ],
+            );
+            y += s(6);
         }
         SettingsSection::Privacy => {
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "block_ads_trackers"), &format!("{blocked_session} {} ({rule_count} {})", tr(lang, "requests_blocked_mid"), tr(lang, "rules_word")), config.adblock_enabled, PageAction::ToggleAdBlock);
