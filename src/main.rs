@@ -11,6 +11,7 @@ mod data;
 mod default_browser;
 mod devtools;
 mod dialog;
+mod doh;
 mod downloads;
 mod engine;
 mod extensions;
@@ -36,6 +37,7 @@ mod theme;
 mod translate;
 mod ui;
 mod updater;
+mod vpn;
 mod wallpaper;
 mod webapp;
 mod welcome;
@@ -69,7 +71,7 @@ fn main() {
             let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(&wa.app_id));
         }
         let _gdiplus = gfx::GdiPlusGuard::init();
-        if let Err(err) = app::App::run(Some(wa.url.clone()), None, Some(wa), false) {
+        if let Err(err) = app::App::run(Some(wa.url.clone()), None, Some(wa), false, false) {
             show_fatal_error("KryonWeb Web App Error", &err);
         }
         wallpaper::clear_caches();
@@ -79,7 +81,8 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let force_new_window = args.iter().any(|a| a.eq_ignore_ascii_case("--new-window"));
+    let private_mode = args.iter().any(|a| a.eq_ignore_ascii_case("--private"));
+    let force_new_window = private_mode || args.iter().any(|a| a.eq_ignore_ascii_case("--new-window"));
     let initial_url = args.iter().find_map(|arg| {
         let trimmed = arg.trim();
         if trimmed.is_empty() || trimmed.starts_with("--") {
@@ -110,7 +113,7 @@ fn main() {
 
     let _gdiplus = gfx::GdiPlusGuard::init();
 
-    if let Err(err) = app::App::run(initial_url, None, None, force_new_window) {
+    if let Err(err) = app::App::run(initial_url, None, None, force_new_window, private_mode) {
         show_fatal_error("KryonWeb Fatal Error", &err);
     }
 

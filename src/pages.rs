@@ -3,7 +3,7 @@ use crate::config::{
     UI_SCALE_OPTIONS, UNLOAD_AFTER_OPTIONS, MEMORY_LIMIT_OPTIONS,
 };
 use crate::extensions::ExtensionStore;
-use crate::gfx::{draw_text_centered, draw_text_ellipsis, Canvas, GdiImage, GfxAssets};
+use crate::gfx::{draw_text_centered, draw_text_ellipsis, draw_text_right, Canvas, GdiImage, GfxAssets};
 use crate::i18n::{tr, ALL_LANGS, Lang};
 use crate::sync::AccountProfile;
 use crate::theme::{Rgb, Theme, THEMES};
@@ -1139,8 +1139,8 @@ pub fn paint_settings_page(
             draw_toggle_row(canvas, hdc, &mut hits, y, tr(lang, "hw_accel"), tr(lang, "hw_accel_desc"), config.hardware_acceleration, PageAction::ToggleHardwareAccel);
             y += s(68);
 
-            // Carbon Footprint Meter Card (SWD v4)
-            let card_h = s(98);
+            // Carbon Footprint Meter Card (SWD v4) + 30-Day History
+            let card_h = s(198);
             let grade = runtime.carbon.eco_grade();
             let grade_col = match grade {
                 "A+" | "A" => Rgb::new(0x10, 0xB9, 0x81),
@@ -1151,7 +1151,7 @@ pub fn paint_settings_page(
             canvas.fill_round_rect(left as f32, y as f32, max_w as f32, card_h as f32, sf(12), theme.card_bg, 255);
             canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, max_w as f32 - 1.0, card_h as f32 - 1.0, sf(12), 1.0, theme.border, 220);
 
-            let badge_rc = RECT { left: left + s(18), top: y + s(21), right: left + s(74), bottom: y + s(77) };
+            let badge_rc = RECT { left: left + s(18), top: y + s(18), right: left + s(74), bottom: y + s(74) };
             canvas.fill_round_rect(badge_rc.left as f32, badge_rc.top as f32, rect_w(&badge_rc), rect_h(&badge_rc), sf(12), grade_col, 42);
             canvas.stroke_round_rect(badge_rc.left as f32 + 0.5, badge_rc.top as f32 + 0.5, rect_w(&badge_rc) - 1.0, rect_h(&badge_rc) - 1.0, sf(12), 1.3, grade_col, 200);
             draw_text_centered(hdc, assets.font_title, grade, badge_rc, grade_col);
@@ -1170,10 +1170,115 @@ pub fn paint_settings_page(
                 crate::carbon::CarbonStats::format_grams(runtime.carbon.saved_grams()),
                 runtime.carbon.blocked_requests
             );
-            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "carbon_title"), RECT { left: left + s(92), top: y + s(14), right: right - s(112), bottom: y + s(36) }, theme.text_primary);
-            draw_text_ellipsis(hdc, assets.font_ui_sm, &emitted_line, RECT { left: left + s(92), top: y + s(40), right: right - s(112), bottom: y + s(60) }, theme.text_muted);
-            draw_text_ellipsis(hdc, assets.font_badge, &saved_line, RECT { left: left + s(92), top: y + s(62), right: right - s(112), bottom: y + s(82) }, Rgb::new(0x10, 0xB9, 0x81));
-            draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(98), top: y + s(33), right: right - s(16), bottom: y + s(65) }, tr(lang, "carbon_reset_btn"), PageAction::ResetCarbonStats);
+            draw_text_ellipsis(hdc, assets.font_ui_bold, tr(lang, "carbon_title"), RECT { left: left + s(92), top: y + s(12), right: right - s(112), bottom: y + s(34) }, theme.text_primary);
+            draw_text_ellipsis(hdc, assets.font_ui_sm, &emitted_line, RECT { left: left + s(92), top: y + s(37), right: right - s(112), bottom: y + s(57) }, theme.text_muted);
+            draw_text_ellipsis(hdc, assets.font_badge, &saved_line, RECT { left: left + s(92), top: y + s(59), right: right - s(112), bottom: y + s(79) }, Rgb::new(0x10, 0xB9, 0x81));
+            draw_btn(canvas, hdc, &mut hits, RECT { left: right - s(98), top: y + s(30), right: right - s(16), bottom: y + s(62) }, tr(lang, "carbon_reset_btn"), PageAction::ResetCarbonStats);
+
+            // Subtle divider between summary and 30-day chart
+            let div_y = y + s(92);
+            canvas.fill_rect((left + s(18)) as f32, div_y as f32, (max_w - s(36)) as f32, 1.0, theme.border, 150);
+
+            let history = runtime.carbon.last_30_days();
+            let max_emitted = history
+                .iter()
+                .map(|d| d.emitted_grams())
+                .fold(0.0_f64, f64::max);
+            let today_emitted = history.last().map(|d| d.emitted_grams()).unwrap_or(0.0);
+            let has_any_data = history
+                .iter()
+                .any(|d| d.bytes_transferred > 0 || d.blocked_requests > 0);
+            let meta_line = format!(
+                "{}: {}  ·  {}: {}",
+                tr(lang, "carbon_today_label"),
+                crate::carbon::CarbonStats::format_grams(today_emitted),
+                tr(lang, "carbon_peak_label"),
+                crate::carbon::CarbonStats::format_grams(max_emitted)
+            );
+            draw_text_ellipsis(
+                hdc,
+                assets.font_ui_sm,
+                tr(lang, "carbon_history_title"),
+                RECT { left: left + s(18), top: div_y + s(8), right: left + s(210), bottom: div_y + s(26) },
+                theme.text_primary,
+            );
+            draw_text_right(
+                hdc,
+                assets.font_badge,
+                &meta_line,
+                RECT { left: left + s(200), top: div_y + s(9), right: right - s(18), bottom: div_y + s(26) },
+                theme.text_muted,
+            );
+
+            let chart_left = left + s(18);
+            let chart_right = right - s(18);
+            let chart_top = div_y + s(32);
+            let chart_h = s(48);
+            let chart_w = (chart_right - chart_left).max(s(60));
+            let n = history.len().max(1);
+            let gap = s(3).max(1);
+            let total_gaps = gap * (n as i32 - 1);
+            let bar_w = ((chart_w - total_gaps) as f32 / n as f32).max(2.0);
+            let scale_max = if max_emitted > 0.0 { max_emitted } else { 1.0 };
+
+            for (i, day) in history.iter().enumerate() {
+                let bx = chart_left as f32 + i as f32 * (bar_w + gap as f32);
+                let is_today = i + 1 == history.len();
+                // Background slot track
+                canvas.fill_round_rect(bx, chart_top as f32, bar_w, chart_h as f32, 2.0, theme.border, 55);
+
+                let g = day.emitted_grams();
+                if g > 0.0 {
+                    let frac = (g / scale_max).clamp(0.10, 1.0) as f32;
+                    let bh = (chart_h as f32 * frac).max(3.0);
+                    let by = chart_top as f32 + chart_h as f32 - bh;
+                    let avg = day.avg_grams_per_page();
+                    let bar_col = if avg <= 0.30 {
+                        Rgb::new(0x10, 0xB9, 0x81)
+                    } else if avg <= 0.55 {
+                        Rgb::new(0x84, 0xCC, 0x16)
+                    } else if avg <= 0.90 {
+                        Rgb::new(0xF5, 0x9E, 0x0B)
+                    } else {
+                        Rgb::new(0xF4, 0x3F, 0x5E)
+                    };
+                    let alpha = if is_today { 245 } else { 195 };
+                    canvas.fill_round_rect(bx, by, bar_w, bh, 2.0, bar_col, alpha);
+                } else if day.blocked_requests > 0 {
+                    // Show a tiny emerald tick if shields blocked trackers even with 0 measured page bytes
+                    canvas.fill_round_rect(bx, (chart_top + chart_h - 3) as f32, bar_w, 3.0, 1.5, Rgb::new(0x10, 0xB9, 0x81), 180);
+                }
+                if is_today {
+                    canvas.stroke_round_rect(bx, chart_top as f32, bar_w, chart_h as f32, 2.0, 1.0, theme.accent, 140);
+                }
+            }
+
+            if !has_any_data {
+                draw_text_centered(
+                    hdc,
+                    assets.font_badge,
+                    tr(lang, "carbon_no_history"),
+                    RECT { left: chart_left, top: chart_top, right: chart_right, bottom: chart_top + chart_h },
+                    theme.text_muted,
+                );
+            }
+
+            let axis_y = chart_top + chart_h + s(5);
+            let start_label = history.first().map(|d| d.date.as_str()).unwrap_or("");
+            draw_text_ellipsis(
+                hdc,
+                assets.font_badge,
+                start_label,
+                RECT { left: chart_left, top: axis_y, right: chart_left + s(120), bottom: axis_y + s(16) },
+                theme.text_muted,
+            );
+            draw_text_right(
+                hdc,
+                assets.font_badge,
+                tr(lang, "carbon_today_label"),
+                RECT { left: chart_right - s(120), top: axis_y, right: chart_right, bottom: axis_y + s(16) },
+                theme.text_muted,
+            );
             y += card_h + s(12);
         }
         SettingsSection::Shortcuts => {

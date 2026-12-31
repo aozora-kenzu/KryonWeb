@@ -243,6 +243,7 @@ pub struct EngineConfig {
     pub download_folder: String,
     pub doh_provider: String,
     pub custom_doh_url: String,
+    pub vpn_proxy_port: Option<u16>,
     pub extensions_enabled: bool,
     pub language: String,
     pub startup_extensions: Vec<StartupExtension>,
@@ -267,6 +268,7 @@ impl EngineConfig {
             download_folder: cfg.effective_download_dir().to_string_lossy().to_string(),
             doh_provider: cfg.doh_provider.clone(),
             custom_doh_url: cfg.custom_doh_url.clone(),
+            vpn_proxy_port: None,
             extensions_enabled: cfg.extensions_enabled,
             language: cfg.language.clone(),
             startup_extensions,
@@ -572,6 +574,7 @@ pub struct WebViewManager {
     download_folder: Rc<RefCell<String>>,
     doh_provider: String,
     custom_doh_url: String,
+    vpn_proxy_port: Option<u16>,
     extensions_enabled: bool,
     language: String,
     startup_extensions: Vec<StartupExtension>,
@@ -627,6 +630,7 @@ impl WebViewManager {
             download_folder: Rc::new(RefCell::new(cfg.download_folder)),
             doh_provider: cfg.doh_provider,
             custom_doh_url: cfg.custom_doh_url,
+            vpn_proxy_port: cfg.vpn_proxy_port,
             extensions_enabled: cfg.extensions_enabled,
             language: cfg.language,
             startup_extensions: cfg.startup_extensions,
@@ -1846,6 +1850,11 @@ impl WebViewManager {
                 args.push(format!(
                     "--dns-over-https-mode=secure --dns-over-https-templates=\"{template}\""
                 ));
+            }
+            if let Some(port) = self.vpn_proxy_port {
+                args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
+                args.push("--proxy-bypass-list=<-loopback>".to_string());
+                args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
             }
             if !self.hardware_acceleration {
                 args.push("--disable-gpu".to_string());

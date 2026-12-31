@@ -29,6 +29,7 @@ pub fn tr_extra(idx: usize, key: &str) -> &'static str {
         "extensions_enabled" => ["拡張機能を有効化", "확장 프로그램 사용", "Erweiterungen aktivieren", "Activer les extensions", "Ativar extensões", "تفعيل الإضافات"],
         "pause" => ["一時停止", "일시정지", "Pause", "Pause", "Pausar", "إيقاف مؤقت"],
         "resume" => ["再開", "재개", "Fortsetzen", "Reprendre", "Retomar", "استئناف"],
+        "retry" => ["再試行", "재시도", "Wiederh.", "Réess.", "Tentar", "إعادة"],
         "ok" => ["OK", "확인", "OK", "OK", "OK", "موافق"],
         "cancel" => ["キャンセル", "취소", "Abbrechen", "Annuler", "Cancelar", "إلغاء"],
         "open" => ["開く", "열기", "Öffnen", "Ouvrir", "Abrir", "فتح"],
@@ -557,6 +558,10 @@ pub fn tr_extra(idx: usize, key: &str) -> &'static str {
         "carbon_saved_prefix" => ["シールド削減", "실드 절감", "Schild sparte", "Bouclier économisé", "Escudo economizou", "وفّر الدرع"],
         "carbon_pages_word" => ["ページ", "페이지", "Seiten", "pages", "páginas", "صفحات"],
         "carbon_reset_btn" => ["リセット", "초기화", "Zurücksetzen", "Réinitialiser", "Zerar", "إعادة ضبط"],
+        "carbon_history_title" => ["30日間の履歴", "30일 기록", "30-Tage-Verlauf", "Historique 30 jours", "Histórico de 30 dias", "سجل 30 يوماً"],
+        "carbon_today_label" => ["今日", "오늘", "Heute", "Aujourd'hui", "Hoje", "اليوم"],
+        "carbon_peak_label" => ["ピーク", "최고", "Spitze", "Pic", "Pico", "الذروة"],
+        "carbon_no_history" => ["日別データはまだありません", "일별 데이터가 아직 없습니다", "Noch keine Tagesdaten", "Aucune donnée quotidienne", "Sem dados diários ainda", "لا توجد بيانات يومية بعد"],
 
         _ => return "",
     };

@@ -1,6 +1,6 @@
 [package]
 name = "kryonweb"
-version = "1.0.4"
+version = "2.0.0"
 edition = "2021"
 description = "KryonWeb — Fast & Secure lightweight web browser for Windows"
 authors = ["Aozora Kenzu <aozora@botsec.dev>"]
@@ -14,6 +14,8 @@ members = ["setup"]
 [dependencies]
 image-webp = "0.2"
 miniz_oxide = "0.8"
+boringtun = "0.7"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-dns"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 webview2-com = "0.39"

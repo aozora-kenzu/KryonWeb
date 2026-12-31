@@ -126,6 +126,10 @@ pub struct TabManager {
 
 impl TabManager {
     pub fn new(initial_url: Option<String>) -> Self {
+        Self::new_with_mode(initial_url, false)
+    }
+
+    pub fn new_with_mode(initial_url: Option<String>, is_private: bool) -> Self {
         let mut mgr = Self {
             tabs: Vec::new(),
             groups: Vec::new(),
@@ -135,7 +139,7 @@ impl TabManager {
             closed_history: Vec::new(),
         };
         let url = initial_url.unwrap_or_else(|| INTERNAL_NEWTAB.to_string());
-        mgr.new_tab(url, false);
+        mgr.new_tab(url, is_private);
         mgr
     }
 

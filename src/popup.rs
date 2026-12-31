@@ -72,6 +72,7 @@ pub enum PopupKind {
     StartContext,
     MainMenu,
     Extensions,
+    VpnMenu(crate::vpn::VpnSnapshot),
     Memory,
     ImportBookmarks(Vec<DetectedBrowser>),
     BookmarkFolder {
@@ -164,6 +165,11 @@ pub enum PopupAction {
     OpenBookmarksPanel,
     OpenDownloadsPanel,
     OpenExtensionsPage,
+    VpnToggle,
+    VpnSelectProfile(String),
+    VpnImportConf,
+    VpnDeleteProfile(String),
+    VpnToggleKillSwitch,
     OpenPasswordsPanel,
     OpenSettingsPage,
     InstallExtensionCrx,
@@ -313,6 +319,32 @@ struct PopupState {
 
 const POPUP_CLASS: PCWSTR = w!("KryonWebFloatingPopup");
 
+thread_local! {
+    /// Tracks the currently open root popup as `(popup_hwnd, owner_hwnd, anchor_x, anchor_y)`.
+    static ACTIVE_ROOT_POPUP: RefCell<Option<(isize, isize, i32, i32)>> = const { RefCell::new(None) };
+    /// Records a root popup dismissed via `WA_INACTIVE` so re-clicking its anchor button closes instead of reopening.
+    static LAST_DISMISSED_POPUP: RefCell<Option<(isize, i32, i32, std::time::Instant)>> = const { RefCell::new(None) };
+}
+
+fn should_suppress_reopen(owner: HWND, anchor_x: i32, anchor_y: i32) -> bool {
+    let dismissed = LAST_DISMISSED_POPUP.with(|slot| slot.borrow_mut().take());
+    if let Some((last_owner, last_x, last_y, when)) = dismissed {
+        return last_owner == owner.0 as isize
+            && last_x == anchor_x
+            && last_y == anchor_y
+            && when.elapsed().as_millis() < 250;
+    }
+    false
+}
+
+fn clear_active_root_if_match(hwnd: HWND) {
+    ACTIVE_ROOT_POPUP.with(|slot| {
+        if slot.borrow().is_some_and(|(h, _, _, _)| h == hwnd.0 as isize) {
+            *slot.borrow_mut() = None;
+        }
+    });
+}
+
 pub fn show_popup(
     owner: HWND,
     anchor_x: i32,
@@ -329,6 +361,9 @@ pub fn show_popup(
     ram_mb: u32,
     result_slot: std::rc::Rc<RefCell<Option<PopupAction>>>,
 ) -> Option<HWND> {
+    if should_suppress_reopen(owner, anchor_x, anchor_y) {
+        return None;
+    }
     let s = |v: i32| scale(v, dpi);
     let extensions: Vec<(usize, String, String, bool, String)> = ext_store
         .items
@@ -347,6 +382,13 @@ pub fn show_popup(
         PopupKind::Extensions => {
             let ext_rows = extensions.len().min(6) as i32;
             (s(258), s(ext_rows * 34 + (if ext_rows > 0 { 12 } else { 0 }) + 4 * 34 + 18))
+        }
+        PopupKind::VpnMenu(ref snap) => {
+            let prof_rows = snap.profiles.len().min(6) as i32;
+            let extra_stats = if snap.status.is_connected() { 22 } else { 0 };
+            let extra_err = if matches!(snap.status, crate::vpn::VpnStatus::Error(_)) { 22 } else { 0 };
+            let list_h = if prof_rows > 0 { prof_rows * 36 + 10 } else { 28 };
+            (s(284), s(16 + 40 + extra_stats + extra_err + 40 + 34 + 10 + list_h + 40 + 10))
         }
         PopupKind::Memory => (s(244), s(168)),
         PopupKind::ImportBookmarks(ref list) => {
@@ -528,6 +570,9 @@ pub fn show_popup(
             result_slot,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+        ACTIVE_ROOT_POPUP.with(|slot| {
+            *slot.borrow_mut() = Some((hwnd.0 as isize, owner.0 as isize, anchor_x, anchor_y));
+        });
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         Some(hwnd)
@@ -834,6 +879,161 @@ fn paint_popup(state: &mut PopupState) {
                             add_row(state, y, s(32), "Chrome Web Store", None, false, 8, PopupAction::InstallExtensionStore); y += s(34);
                             add_row(state, y, s(32), tr(lang, "load_from_folder"), None, false, 12, PopupAction::InstallExtensionFolder); y += s(34);
                             add_row(state, y, s(32), tr(lang, "manage_extensions"), None, false, 2, PopupAction::OpenExtensionsPage);
+                        }
+                        PopupKind::VpnMenu(snap) => {
+                            let is_conn = snap.status.is_connected();
+                            let is_active = snap.status.is_active();
+                            let status_col = if is_conn {
+                                Rgb::new(0x22, 0xC5, 0x5E)
+                            } else if matches!(snap.status, crate::vpn::VpnStatus::Connecting) {
+                                Rgb::new(0xF5, 0x9E, 0x0B)
+                            } else if matches!(snap.status, crate::vpn::VpnStatus::Error(_)) {
+                                th.danger
+                            } else {
+                                th.text_muted
+                            };
+
+                            // Header row: Shield + "WireGuard VPN" + status pill
+                            canvas.icon_shield((pad + s(12)) as f32, (y + s(18)) as f32, sf(14), stroke, status_col, 240, is_conn);
+                            draw_text_ellipsis(
+                                buf.hdc(),
+                                state.assets.font_ui_sm,
+                                "WireGuard VPN",
+                                RECT { left: pad + s(28), top: y, right: w - pad - s(92), bottom: y + s(34) },
+                                th.text_primary,
+                            );
+                            let badge_txt = snap.status.short_label();
+                            let badge_rc = RECT { left: w - pad - s(88), top: y + s(7), right: w - pad - s(2), bottom: y + s(27) };
+                            canvas.fill_round_rect(badge_rc.left as f32, badge_rc.top as f32, (badge_rc.right - badge_rc.left) as f32, (badge_rc.bottom - badge_rc.top) as f32, sf(10), status_col, 40);
+                            draw_text_centered(buf.hdc(), state.assets.font_badge, badge_txt, badge_rc, status_col);
+                            y += s(38);
+
+                            if is_conn {
+                                let stats_txt = format!(
+                                    "↓ {}   ↑ {}",
+                                    crate::vpn::format_bytes(snap.rx_bytes),
+                                    crate::vpn::format_bytes(snap.tx_bytes)
+                                );
+                                draw_text_ellipsis(
+                                    buf.hdc(),
+                                    state.assets.font_badge,
+                                    &stats_txt,
+                                    RECT { left: pad + s(8), top: y, right: w - pad - s(8), bottom: y + s(18) },
+                                    th.text_muted,
+                                );
+                                y += s(22);
+                            }
+                            if let crate::vpn::VpnStatus::Error(ref err) = snap.status {
+                                draw_text_ellipsis(
+                                    buf.hdc(),
+                                    state.assets.font_badge,
+                                    err,
+                                    RECT { left: pad + s(8), top: y, right: w - pad - s(8), bottom: y + s(18) },
+                                    th.danger,
+                                );
+                                y += s(22);
+                            }
+
+                            // Primary Connect / Disconnect button
+                            let btn_rc = RECT { left: pad + s(4), top: y, right: w - pad - s(4), bottom: y + s(34) };
+                            let btn_hit = state.hits.len();
+                            let btn_hov = state.hover_idx == Some(btn_hit);
+                            let btn_bg = if is_active {
+                                if btn_hov { Rgb::new(0xDC, 0x26, 0x26) } else { Rgb::new(0xEF, 0x44, 0x44) }
+                            } else {
+                                if btn_hov { th.accent_warm } else { th.accent }
+                            };
+                            canvas.fill_round_rect(btn_rc.left as f32, btn_rc.top as f32, (btn_rc.right - btn_rc.left) as f32, (btn_rc.bottom - btn_rc.top) as f32, sf(8), btn_bg, 235);
+                            let btn_lbl = if is_conn {
+                                "Disconnect"
+                            } else if is_active {
+                                "Cancel"
+                            } else {
+                                "Connect"
+                            };
+                            draw_text_centered(buf.hdc(), state.assets.font_ui_sm, btn_lbl, btn_rc, Rgb::new(0xFF, 0xFF, 0xFF));
+                            state.hits.push(HitItem { rect: btn_rc, action: PopupAction::VpnToggle });
+                            y += s(40);
+
+                            // Kill-switch toggle row
+                            let ks_rc = RECT { left: pad, top: y, right: w - pad, bottom: y + s(32) };
+                            let ks_hit = state.hits.len();
+                            if state.hover_idx == Some(ks_hit) {
+                                canvas.fill_round_rect(ks_rc.left as f32, ks_rc.top as f32, (ks_rc.right - ks_rc.left) as f32, sf(32), sf(7), th.tab_hover_bg, 255);
+                            }
+                            draw_text_ellipsis(
+                                buf.hdc(),
+                                state.assets.font_ui_sm,
+                                "Kill-Switch (block leaks)",
+                                RECT { left: ks_rc.left + s(10), top: ks_rc.top, right: ks_rc.right - s(48), bottom: ks_rc.bottom },
+                                th.text_primary,
+                            );
+                            let sw_w = sf(30);
+                            let sw_h = sf(16);
+                            let sw_x = (ks_rc.right - s(10)) as f32 - sw_w;
+                            let sw_y = (ks_rc.top + ks_rc.bottom) as f32 * 0.5 - sw_h * 0.5;
+                            canvas.fill_round_rect(sw_x, sw_y, sw_w, sw_h, sw_h * 0.5, if snap.kill_switch { th.accent } else { th.border }, 255);
+                            let knob_x = if snap.kill_switch { sw_x + sw_w - sw_h * 0.5 } else { sw_x + sw_h * 0.5 };
+                            canvas.fill_circle(knob_x, sw_y + sw_h * 0.5, sw_h * 0.36, Rgb::new(0xFF, 0xFF, 0xFF), 255);
+                            state.hits.push(HitItem { rect: ks_rc, action: PopupAction::VpnToggleKillSwitch });
+                            y += s(34);
+
+                            y += s(4);
+                            sep(y);
+                            y += s(8);
+
+                            // Profile list
+                            if snap.profiles.is_empty() {
+                                draw_text_centered(
+                                    buf.hdc(),
+                                    state.assets.font_badge,
+                                    "No WireGuard .conf imported yet",
+                                    RECT { left: pad, top: y, right: w - pad, bottom: y + s(24) },
+                                    th.text_muted,
+                                );
+                                y += s(28);
+                            } else {
+                                for (pid, pname, pendpoint) in snap.profiles.iter().take(6) {
+                                    let is_sel = snap.active_profile_id.as_deref() == Some(pid.as_str());
+                                    let row_rc = RECT { left: pad, top: y, right: w - pad - s(30), bottom: y + s(34) };
+                                    let del_rc = RECT { left: w - pad - s(28), top: y + s(3), right: w - pad, bottom: y + s(31) };
+                                    let hit_i = state.hits.len();
+                                    if state.hover_idx == Some(hit_i) {
+                                        canvas.fill_round_rect(row_rc.left as f32, row_rc.top as f32, (row_rc.right - row_rc.left) as f32, sf(34), sf(7), th.tab_hover_bg, 255);
+                                    }
+                                    if is_sel {
+                                        canvas.icon_check((row_rc.left + s(12)) as f32, (row_rc.top + row_rc.bottom) as f32 * 0.5, sf(10), stroke * 1.1, th.accent, 255);
+                                    }
+                                    draw_text_ellipsis(
+                                        buf.hdc(),
+                                        state.assets.font_ui_sm,
+                                        pname,
+                                        RECT { left: row_rc.left + s(26), top: row_rc.top + s(1), right: row_rc.right - s(6), bottom: row_rc.top + s(19) },
+                                        if is_sel { th.accent } else { th.text_primary },
+                                    );
+                                    draw_text_ellipsis(
+                                        buf.hdc(),
+                                        state.assets.font_badge,
+                                        pendpoint,
+                                        RECT { left: row_rc.left + s(26), top: row_rc.top + s(18), right: row_rc.right - s(6), bottom: row_rc.bottom - s(1) },
+                                        th.text_muted,
+                                    );
+                                    state.hits.push(HitItem { rect: row_rc, action: PopupAction::VpnSelectProfile(pid.clone()) });
+
+                                    let del_hit = state.hits.len();
+                                    if state.hover_idx == Some(del_hit) {
+                                        canvas.fill_round_rect(del_rc.left as f32, del_rc.top as f32, (del_rc.right - del_rc.left) as f32, (del_rc.bottom - del_rc.top) as f32, sf(6), th.danger, 45);
+                                    }
+                                    canvas.icon_close((del_rc.left + del_rc.right) as f32 * 0.5, (del_rc.top + del_rc.bottom) as f32 * 0.5, sf(8), stroke, th.text_muted, 220);
+                                    state.hits.push(HitItem { rect: del_rc, action: PopupAction::VpnDeleteProfile(pid.clone()) });
+                                    y += s(36);
+                                }
+                                y += s(6);
+                            }
+
+                            sep(y);
+                            y += s(6);
+                            add_row(state, y, s(32), "Import WireGuard .conf…", None, false, 12, PopupAction::VpnImportConf);
                         }
                         PopupKind::ImportBookmarks(list) => {
                             if list.is_empty() {
@@ -1543,6 +1743,7 @@ unsafe fn destroy_popup_root(hwnd: HWND, state: &mut PopupState) {
         }
         cur = (*ptr).parent_popup;
     }
+    clear_active_root_if_match(root);
     if root == hwnd {
         close_child_submenu(state);
         let _ = DestroyWindow(hwnd);
@@ -2589,6 +2790,18 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && !state.is_submenu {
                 let other = HWND(lparam.0 as *mut _);
                 if !is_descendant_popup(state, other) {
+                    let active = ACTIVE_ROOT_POPUP.with(|slot| {
+                        if slot.borrow().is_some_and(|(h, _, _, _)| h == hwnd.0 as isize) {
+                            slot.borrow_mut().take()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((_, owner_id, ax, ay)) = active {
+                        LAST_DISMISSED_POPUP.with(|slot| {
+                            *slot.borrow_mut() = Some((owner_id, ax, ay, std::time::Instant::now()));
+                        });
+                    }
                     close_child_submenu(state);
                     let _ = DestroyWindow(hwnd);
                     return windows::Win32::Foundation::LRESULT(0);
@@ -2596,6 +2809,9 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             }
         }
         WM_DESTROY => {
+            if !state.is_submenu {
+                clear_active_root_if_match(hwnd);
+            }
             close_child_submenu(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));

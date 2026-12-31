@@ -8,7 +8,7 @@ use crate::dialog::{
     clear_clipboard_if_matches, confirm_dialog, copy_to_clipboard, has_clipboard_text, pick_file,
     pick_folder, pick_save_file, prompt_input, prompt_password, read_clipboard_text,
 };
-use crate::downloads::DownloadStore;
+use crate::downloads::{is_executable_download, DownloadStore};
 use crate::engine::{
     webview2_runtime_version, EngineConfig, ScriptTag,
     WebViewEvent, WebViewManager, WM_APP_WEBVIEW_EVENT,
@@ -19,7 +19,10 @@ use crate::gfx::{Canvas, DoubleBuffer, GdiImage, GfxAssets};
 use crate::i18n::{tr, Lang};
 use crate::instance::{main_window_class_for, SingleInstance, COPYDATA_KRYON_MAGIC, WEBAPP_WINDOW_CLASS};
 use crate::pages::{paint_extensions_page, paint_settings_page, PageAction, PageHit, SettingsRuntime, SettingsSection};
-use crate::panel::{paint_side_panel, PanelAction, PanelHit, PanelTab};
+use crate::panel::{
+    paint_side_panel, PanelAction, PanelBmDragItem, PanelBmDragVisual, PanelBmSlot, PanelHit,
+    PanelTab,
+};
 use crate::passwords::{build_autofill_script, entry_matches_url, PasswordVault};
 use crate::popup::{
     create_extension_popup_window, position_extension_popup_window, show_popup,
@@ -30,7 +33,7 @@ use crate::popup::{
 use crate::sync::{complete_google_oauth, download_avatar, effective_google_client_id, prepare_google_oauth, sync_with_google_drive, AccountProfile, SyncPayload};
 use crate::tab::{load_session, now_epoch, save_session, TabManager};
 use crate::theme::{self, Theme};
-use crate::translate::{build_apply_translations_js, translate_text, EXTRACT_PAGE_SEGMENTS_JS, GET_SELECTION_JS, RESTORE_ORIGINAL_JS};
+use crate::translate::{build_apply_translations_js, translate_segments_batched, translate_text, EXTRACT_PAGE_SEGMENTS_JS, GET_SELECTION_JS, RESTORE_ORIGINAL_JS};
 use crate::ui::{contains, paint_chrome, paint_start_page, paint_toast, scale, tooltip_for_hover, HitTarget, LayoutRects, TabDragVisual, ToastKind};
 use crate::updater::{check_latest_release, download_and_stage_update, launch_self_replace_and_restart, ReleaseInfo};
 use crate::webapp::{
@@ -71,17 +74,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, IsIconic, IsZoomed, LoadCursorW, LoadImageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, KillTimer,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWLP_USERDATA,
-    GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GWL_EXSTYLE,
+    GWLP_USERDATA, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE,
     LR_LOADFROMFILE, LR_SHARED, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER,
     SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, WA_INACTIVE,
+    WINDOWPLACEMENT, WM_ACTIVATE,
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCCREATE,
     WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_RIGHT,
+    WS_EX_RTLREADING, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const EDIT_ID: usize = 1001;
@@ -116,6 +121,7 @@ const TIMER_TOUR_ANIM: usize = 6;
 const TIMER_CLIPBOARD_CLEAR: usize = 7;
 const TIMER_OMNI_SUGGEST: usize = 8;
 const TIMER_POST_LOAD_TIDY: usize = 9;
+const TIMER_VPN_STATUS: usize = 10;
 
 #[derive(Clone)]
 enum BookmarkClipboard {
@@ -193,6 +199,40 @@ enum BookmarkDropAction {
     },
 }
 
+#[derive(Debug, Clone)]
+struct PanelBmDragState {
+    src: PanelBmDragItem,
+    src_parent_folder: String,
+    start_x: i32,
+    start_y: i32,
+    cur_x: i32,
+    cur_y: i32,
+    active: bool,
+}
+
+#[derive(Debug, Clone)]
+enum PanelBmDropAction {
+    None,
+    ReorderTop {
+        src: BookmarkBarEntry,
+        insert_before: Option<BookmarkBarEntry>,
+    },
+    ReorderInFolder {
+        folder: String,
+        src_url: String,
+        insert_before_url: Option<String>,
+    },
+    MoveToFolder {
+        bm_idx: usize,
+        folder: String,
+    },
+    MoveToFolderAndReorder {
+        bm_idx: usize,
+        folder: String,
+        insert_before_url: Option<String>,
+    },
+}
+
 pub struct App {
     hwnd: HWND,
     edit_hwnd: HWND,
@@ -206,7 +246,10 @@ pub struct App {
     bookmarks: BookmarkStore,
     profiles: crate::profiles::ProfileStore,
     tab_media: HashMap<u64, Vec<crate::media::DetectedMedia>>,
+    media_jobs: HashMap<u64, Arc<crate::media::MediaJob>>,
     next_media_dl_id: u64,
+    pending_dl_retries: Vec<(u64, String, u64)>,
+    last_dl_pill_mode: u8,
     collapsed_bm_folders: HashSet<String>,
     bm_folder_anchor_rc: Option<RECT>,
     history: HistoryStore,
@@ -235,6 +278,9 @@ pub struct App {
     omni_remote_query: String,
     omni_remote_suggestions: Vec<String>,
     webapp: Option<WebAppLaunch>,
+    vpn: crate::vpn::VpnManager,
+    last_vpn_status: crate::vpn::VpnStatus,
+    last_vpn_traffic: (u64, u64),
     engine: WebViewManager,
     assets: GfxAssets,
     custom_wp_img: Option<GdiImage>,
@@ -255,6 +301,8 @@ pub struct App {
     panel_scroll: i32,
     panel_max_scroll: i32,
     panel_hits: RefCell<Vec<PanelHit>>,
+    panel_bm_slots: RefCell<Vec<PanelBmSlot>>,
+    panel_bm_drag: Option<PanelBmDragState>,
     panel_hover_idx: Option<usize>,
     page_scroll: i32,
     page_max_scroll: i32,
@@ -301,6 +349,7 @@ pub struct App {
     ext_popup_last_closed: Option<(usize, std::time::Instant)>,
     skip_session_save: bool,
     is_secondary_window: bool,
+    is_private_window: bool,
     config_corrupt_lock: bool,
     is_default_browser: bool,
     is_browser_registered: bool,
@@ -309,17 +358,6 @@ pub struct App {
     last_copied_password: Option<String>,
     tidy_tab_id: Option<u64>,
     layout: LayoutRects,
-}
-
-fn is_executable_download(path: &str) -> bool {
-    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "exe" | "msi" | "msp" | "bat" | "cmd" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf"
-            | "wsh" | "scr" | "com" | "pif" | "hta" | "lnk" | "reg"
-    )
 }
 
 fn localized_internal_tab_title(lang: Lang, url: &str, is_private: bool) -> Option<String> {
@@ -345,6 +383,7 @@ impl App {
         single_instance: Option<SingleInstance>,
         webapp: Option<WebAppLaunch>,
         force_new_window: bool,
+        is_private_window: bool,
     ) -> windows::core::Result<()> {
         let storage = Storage::detect();
         storage.cleanup_stale_private_dirs();
@@ -402,9 +441,11 @@ impl App {
 
         let is_webapp = webapp.is_some();
         let other_window_running = !is_webapp && crate::instance::is_instance_running(&storage.root);
-        let is_secondary_window = !is_webapp && other_window_running;
+        let is_secondary_window = !is_webapp && !is_private_window && other_window_running;
         let window_class_hstr = if is_webapp {
             HSTRING::from(WEBAPP_WINDOW_CLASS)
+        } else if is_private_window {
+            HSTRING::from(format!("{}_Private", main_window_class_for(&storage.root)))
         } else {
             HSTRING::from(main_window_class_for(&storage.root))
         };
@@ -430,7 +471,7 @@ impl App {
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
                 let (cx, cy, cw, ch) = win_state.clamped_to_work_area(mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom);
                 wx = cx; wy = cy; initial_w = cw; initial_h = ch;
-                if force_new_window && initial_url.is_none() && other_window_running {
+                if (force_new_window || is_private_window) && initial_url.is_none() && other_window_running {
                     let max_x = (mi.rcWork.right - initial_w).max(mi.rcWork.left);
                     let max_y = (mi.rcWork.bottom - initial_h).max(mi.rcWork.top);
                     wx = (wx + 28).min(max_x);
@@ -472,18 +513,22 @@ impl App {
         let assets = GfxAssets::new(eff_dpi);
         let omnibox_brush = unsafe { CreateSolidBrush(COLORREF(theme.omnibox_bg.colorref())) };
 
-        let should_restore_session = !is_webapp && config.restore_session && !is_secondary_window;
+        let should_restore_session = !is_webapp && !is_private_window && config.restore_session && !is_secondary_window;
         let saved_session = if should_restore_session {
             load_session(&storage.session_path())
         } else {
             Vec::new()
         };
-        let mut tabs = TabManager::init_tabs(
-            initial_url.clone(),
-            &saved_session,
-            should_restore_session,
-            is_webapp,
-        );
+        let mut tabs = if is_private_window {
+            TabManager::new_with_mode(initial_url.clone(), true)
+        } else {
+            TabManager::init_tabs(
+                initial_url.clone(),
+                &saved_session,
+                should_restore_session,
+                is_webapp,
+            )
+        };
         let active_url = tabs.active().url.clone();
         let initial_settings_section = if is_settings_url(&active_url) {
             tabs.active_mut().title = tr(lang, "settings").to_string();
@@ -530,8 +575,11 @@ impl App {
             .filter(|e| !e.enabled && !e.runtime_id.is_empty())
             .map(|e| e.runtime_id.clone())
             .collect();
+        let vpn = crate::vpn::VpnManager::new(storage.root.clone());
+        let last_vpn_status = vpn.status();
         let mut engine_cfg = EngineConfig::from_app(&config, startup_exts);
         engine_cfg.disabled_extension_ids = disabled_ext_ids;
+        engine_cfg.vpn_proxy_port = vpn.proxy_port();
         let mut engine = WebViewManager::new(hwnd, storage.clone(), engine_cfg);
         engine.set_next_download_id(max_browser_dl_id.saturating_add(1).max(1));
         let shortcuts = ShortcutMap::from_overrides(&config.custom_shortcuts);
@@ -550,7 +598,7 @@ impl App {
             .filter(|(_, e)| e.enabled && e.pinned)
             .map(|(i, _)| i)
             .collect();
-        let layout = LayoutRects::compute(initial_w, initial_h, eff_dpi, assets.edit_height, assets.font_badge, &tabs, &bookmarks, &pinned_ext_indices, &config, false, 0, false, false, is_webapp);
+        let layout = LayoutRects::compute(initial_w, initial_h, eff_dpi, assets.edit_height, assets.font_badge, &tabs, &bookmarks, &pinned_ext_indices, &config, false, 0, false, false, is_webapp, 0, false);
 
         let edit_hwnd = unsafe {
             CreateWindowExW(
@@ -602,6 +650,7 @@ impl App {
             SendMessageW(edit_hwnd, WM_SETFONT, Some(WPARAM(assets.font_ui.0 as usize)), Some(LPARAM(1)));
             SendMessageW(start_edit_hwnd, WM_SETFONT, Some(WPARAM(assets.font_ui.0 as usize)), Some(LPARAM(1)));
             let _ = SetTimer(Some(hwnd), TIMER_EMBER, 15_000, None);
+            let _ = SetTimer(Some(hwnd), TIMER_VPN_STATUS, 750, None);
         }
 
         if !is_webapp {
@@ -621,7 +670,10 @@ impl App {
             bookmarks,
             profiles,
             tab_media: HashMap::new(),
+            media_jobs: HashMap::new(),
             next_media_dl_id: max_media_dl_id.saturating_add(1),
+            pending_dl_retries: Vec::new(),
+            last_dl_pill_mode: 0,
             collapsed_bm_folders: HashSet::new(),
             bm_folder_anchor_rc: None,
             history,
@@ -650,6 +702,9 @@ impl App {
             omni_remote_query: String::new(),
             omni_remote_suggestions: Vec::new(),
             webapp: webapp.clone(),
+            vpn,
+            last_vpn_status,
+            last_vpn_traffic: (0, 0),
             engine,
             assets,
             custom_wp_img,
@@ -670,6 +725,8 @@ impl App {
             panel_scroll: 0,
             panel_max_scroll: 0,
             panel_hits: RefCell::new(Vec::new()),
+            panel_bm_slots: RefCell::new(Vec::new()),
+            panel_bm_drag: None,
             panel_hover_idx: None,
             page_scroll: 0,
             page_max_scroll: 0,
@@ -714,8 +771,9 @@ impl App {
             ext_popup_anchor_screen: (0, 0),
             ext_popup_pending_path: None,
             ext_popup_last_closed: None,
-            skip_session_save: is_webapp,
+            skip_session_save: is_webapp || is_private_window,
             is_secondary_window,
+            is_private_window,
             config_corrupt_lock,
             is_default_browser,
             is_browser_registered,
@@ -729,6 +787,7 @@ impl App {
         app.omni_dropdown = OmniDropdownWindow::new(hwnd, pick_slot_clone);
 
         app.apply_dwm_chrome();
+        app.apply_rtl_direction();
         app.apply_cue_banner();
         app.update_layout();
         app.sync_omnibox_text_force();
@@ -770,7 +829,7 @@ impl App {
             }
         }
 
-        if app.config.auto_check_updates {
+        if !is_private_window && app.config.auto_check_updates {
             let queue = Arc::clone(&app.async_queue);
             let hwnd_raw = app.hwnd.0 as isize;
             std::thread::spawn(move || {
@@ -780,7 +839,7 @@ impl App {
             });
         }
 
-        if !is_webapp && !app.config.welcomed {
+        if !is_webapp && !is_private_window && !app.config.welcomed {
             app.start_welcome_tour(false);
         }
 
@@ -799,7 +858,7 @@ impl App {
             let tab_id = app.tabs.active().id;
             let content = app.layout.content;
             let show_now = app.welcome_tour.is_none();
-            app.engine.open_url(tab_id, &active_url, false, content, show_now);
+            app.engine.open_url(tab_id, &active_url, app.tabs.active().is_private, content, show_now);
         }
 
         let mut msg = MSG::default();
@@ -839,6 +898,51 @@ impl App {
             let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, mem::size_of_val(&corner) as u32);
             let margins = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 };
             let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
+        }
+    }
+
+    fn apply_rtl_direction(&self) {
+        let rtl = self.lang.is_rtl();
+        crate::gfx::set_ui_rtl(rtl);
+        let rtl_bits = (WS_EX_RTLREADING.0 | WS_EX_RIGHT.0) as isize;
+        for edit in [self.edit_hwnd, self.start_edit_hwnd] {
+            unsafe {
+                let ex = GetWindowLongPtrW(edit, GWL_EXSTYLE);
+                let next = if rtl { ex | rtl_bits } else { ex & !rtl_bits };
+                if next != ex {
+                    let _ = SetWindowLongPtrW(edit, GWL_EXSTYLE, next);
+                    let _ = SetWindowPos(
+                        edit,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+                let _ = InvalidateRect(Some(edit), None, true);
+            }
+        }
+    }
+
+    fn sync_media_job_progress(&mut self) {
+        if self.media_jobs.is_empty() {
+            return;
+        }
+        for (id, job) in &self.media_jobs {
+            let (state, received, total) = job.snapshot();
+            if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == *id) {
+                item.received_bytes = received.max(item.received_bytes);
+                if total > 0 {
+                    item.total_bytes = total;
+                }
+                match state {
+                    crate::media::MEDIA_JOB_PAUSED => item.state = crate::downloads::DownloadState::Paused,
+                    crate::media::MEDIA_JOB_RUN => item.state = crate::downloads::DownloadState::InProgress,
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -1098,11 +1202,22 @@ impl App {
         }
     }
 
+    fn sync_dl_pill_layout(&mut self) {
+        let mode = self.downloads.toolbar_summary().pill_mode();
+        if mode != self.last_dl_pill_mode {
+            self.last_dl_pill_mode = mode;
+            self.update_layout();
+        }
+    }
+
     fn update_layout(&mut self) {
         let mut rc = RECT::default();
         unsafe { let _ = GetClientRect(self.hwnd, &mut rc); }
         let eff_dpi = self.effective_dpi();
         let pinned_ext = self.pinned_ext_indices();
+        let dl_pill_mode = self.downloads.toolbar_summary().pill_mode();
+        self.last_dl_pill_mode = dl_pill_mode;
+        let vpn_show_traffic = self.vpn.status().is_connected();
         self.layout = LayoutRects::compute(
             (rc.right - rc.left).max(0),
             (rc.bottom - rc.top).max(0),
@@ -1118,6 +1233,8 @@ impl App {
             self.vtab_hovered,
             self.fullscreen,
             self.webapp.is_some(),
+            dl_pill_mode,
+            vpn_show_traffic,
         );
         self.vtab_max_scroll = self.layout.vtab_max_scroll;
         if self.vtab_scroll > self.vtab_max_scroll { self.vtab_scroll = self.vtab_max_scroll; }
@@ -1174,14 +1291,25 @@ impl App {
         } else {
             String::new()
         };
-        let title = if is_newtab_url(&tab.url) {
-            if tab.is_private { format!("{} — KryonWeb{prof_suffix}", tr(self.lang, "ember_tab")) } else { format!("KryonWeb{prof_suffix}") }
-        } else if is_settings_url(&tab.url) {
-            format!("{} — KryonWeb{prof_suffix}", tr(self.lang, "settings"))
-        } else if is_extensions_url(&tab.url) {
-            format!("{} — KryonWeb{prof_suffix}", tr(self.lang, "extensions"))
+        let priv_suffix = if self.is_private_window {
+            format!(" — {}", tr(self.lang, "private_window"))
         } else {
-            format!("{} — KryonWeb{prof_suffix}", tab.display_title())
+            String::new()
+        };
+        let title = if is_newtab_url(&tab.url) {
+            if self.is_private_window {
+                format!("{} — KryonWeb{prof_suffix}", tr(self.lang, "private_window"))
+            } else if tab.is_private {
+                format!("{} — KryonWeb{prof_suffix}", tr(self.lang, "ember_tab"))
+            } else {
+                format!("KryonWeb{prof_suffix}")
+            }
+        } else if is_settings_url(&tab.url) {
+            format!("{} — KryonWeb{prof_suffix}{priv_suffix}", tr(self.lang, "settings"))
+        } else if is_extensions_url(&tab.url) {
+            format!("{} — KryonWeb{prof_suffix}{priv_suffix}", tr(self.lang, "extensions"))
+        } else {
+            format!("{} — KryonWeb{prof_suffix}{priv_suffix}", tab.display_title())
         };
         unsafe { let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title)); }
     }
@@ -1416,6 +1544,7 @@ impl App {
     }
 
     fn open_new_tab(&mut self, url: &str, is_private: bool) {
+        let is_private = is_private || self.is_private_window;
         if self.webapp.is_some() {
             self.open_url_in_main_browser(url);
             return;
@@ -2000,7 +2129,10 @@ impl App {
             PopupAction::ToggleShowBottomButtons => { self.config.show_bottom_buttons = !self.config.show_bottom_buttons; let _ = self.config.save(&self.storage); self.update_layout(); }
             PopupAction::ResetStartDefaults => { self.config.reset_start_page_defaults(); let _ = self.config.save(&self.storage); self.update_layout(); }
             PopupAction::NewTab => self.open_new_tab(INTERNAL_NEWTAB, false),
-            PopupAction::NewPrivateWindow | PopupAction::NewEmberTab => self.open_new_tab(INTERNAL_NEWTAB, true),
+            PopupAction::NewPrivateWindow => {
+                let _ = crate::profiles::ProfileStore::spawn_private_window(&self.storage.profile_id, None);
+            }
+            PopupAction::NewEmberTab => self.open_new_tab(INTERNAL_NEWTAB, true),
             PopupAction::ReopenClosedTab => self.handle_shortcut(b'T' as u32, true, true, false),
             PopupAction::ZoomOut => {
                 let next = crate::tab::step_zoom_pct(self.tabs.active().zoom_pct, false);
@@ -2035,6 +2167,59 @@ impl App {
             PopupAction::OpenBookmarksPanel => self.open_panel(PanelTab::Bookmarks),
             PopupAction::OpenDownloadsPanel => self.open_panel(PanelTab::Downloads),
             PopupAction::OpenExtensionsPage => self.open_internal_tab(INTERNAL_EXTENSIONS),
+            PopupAction::VpnToggle => {
+                match self.vpn.toggle_connect() {
+                    Ok(true) => self.show_toast("WireGuard VPN connecting…", ToastKind::Info),
+                    Ok(false) => self.show_toast("WireGuard VPN disconnected", ToastKind::Info),
+                    Err(e) => self.show_toast(&e, ToastKind::Error),
+                }
+                self.last_vpn_status = self.vpn.status();
+                self.update_layout();
+                self.invalidate();
+            }
+            PopupAction::VpnSelectProfile(id) => {
+                if let Err(e) = self.vpn.select_profile(&id) {
+                    self.show_toast(&e, ToastKind::Error);
+                } else {
+                    let snap = self.vpn.snapshot();
+                    self.show_toast(&format!("VPN profile: {}", snap.active_profile_name), ToastKind::Info);
+                }
+                self.last_vpn_status = self.vpn.status();
+                self.update_layout();
+                self.invalidate();
+            }
+            PopupAction::VpnImportConf => {
+                if let Some(path) = pick_file(self.hwnd, "Import WireGuard Configuration", "WireGuard Config (*.conf)|*.conf|All Files (*.*)|*.*") {
+                    match self.vpn.import_conf_file(&path) {
+                        Ok(prof) => {
+                            self.show_toast(&format!("Imported VPN: {}", prof.name), ToastKind::Success);
+                            let r = self.layout.vpn_btn;
+                            self.open_popup_at(&r, false, false, PopupKind::VpnMenu(self.vpn.snapshot()));
+                        }
+                        Err(e) => self.show_toast(&e, ToastKind::Error),
+                    }
+                    self.invalidate();
+                }
+            }
+            PopupAction::VpnDeleteProfile(id) => {
+                if let Err(e) = self.vpn.delete_profile(&id) {
+                    self.show_toast(&e, ToastKind::Error);
+                } else {
+                    self.show_toast("VPN profile removed", ToastKind::Info);
+                }
+                self.last_vpn_status = self.vpn.status();
+                self.update_layout();
+                self.invalidate();
+            }
+            PopupAction::VpnToggleKillSwitch => {
+                let on = self.vpn.toggle_kill_switch();
+                self.show_toast(
+                    if on { "VPN Kill-Switch enabled" } else { "VPN Kill-Switch disabled" },
+                    if on { ToastKind::Success } else { ToastKind::Info },
+                );
+                let r = self.layout.vpn_btn;
+                self.open_popup_at(&r, false, false, PopupKind::VpnMenu(self.vpn.snapshot()));
+            }
             PopupAction::OpenPasswordsPanel => self.open_panel(PanelTab::Passwords),
             PopupAction::OpenSettingsPage => self.open_internal_tab(INTERNAL_SETTINGS),
             PopupAction::InstallExtensionCrx => self.handle_panel_action(PanelAction::InstallExtensionCrx),
@@ -2712,6 +2897,7 @@ impl App {
                         tab.title = title;
                     }
                 }
+                self.apply_rtl_direction();
                 self.apply_cue_banner();
                 self.update_window_title();
                 let _ = self.config.save(&self.storage);
@@ -3177,6 +3363,7 @@ impl App {
                     self.notes.items = payload.notes;
                     self.config_corrupt_lock = false;
                     self.lang = Lang::from_code(&self.config.language);
+                    self.apply_rtl_direction();
                     for tab in self.tabs.tabs_mut() {
                         if let Some(title) = localized_internal_tab_title(self.lang, &tab.url, tab.is_private) {
                             tab.title = title;
@@ -3466,7 +3653,10 @@ impl App {
                     }
                 }
                 ShortcutAction::NewTab => self.open_new_tab(INTERNAL_NEWTAB, false),
-                ShortcutAction::NewPrivate | ShortcutAction::NewEmber => self.open_new_tab(INTERNAL_NEWTAB, true),
+                ShortcutAction::NewPrivate => {
+                    let _ = crate::profiles::ProfileStore::spawn_private_window(&self.storage.profile_id, None);
+                }
+                ShortcutAction::NewEmber => self.open_new_tab(INTERNAL_NEWTAB, true),
                 ShortcutAction::NewWindow => {
                     let _ = crate::profiles::ProfileStore::spawn_profile_window(&self.storage.profile_id);
                 }
@@ -3633,7 +3823,7 @@ impl App {
                                 if !p.theme_id.is_empty() { self.config.theme_id = p.theme_id; }
                                 if !p.wallpaper_id.is_empty() { self.config.wallpaper_id = p.wallpaper_id; }
                                 if !p.search_engine.is_empty() { self.config.search_engine = p.search_engine; }
-                                if !p.language.is_empty() { self.config.language = p.language; self.lang = Lang::from_code(&self.config.language); self.apply_cue_banner(); self.update_window_title(); }
+                                if !p.language.is_empty() { self.config.language = p.language; self.lang = Lang::from_code(&self.config.language); self.apply_rtl_direction(); self.apply_cue_banner(); self.update_window_title(); }
                                 let _ = self.config.save(&self.storage);
                                 self.refresh_theme();
                             }
@@ -3653,6 +3843,7 @@ impl App {
                     }
                 }
                 AsyncResult::MediaDownloaded { id, filename, url, result } => {
+                    let was_canceled = self.media_jobs.remove(&id).map(|j| j.is_canceled()).unwrap_or(false);
                     match result {
                         Ok((saved_path, bytes)) => {
                             let path_str = saved_path.to_string_lossy().to_string();
@@ -3667,9 +3858,14 @@ impl App {
                         Err(e) => {
                             self.downloads.add_or_update(id, filename, String::new(), url, 0, 0, crate::downloads::DownloadState::Interrupted);
                             let _ = self.downloads.save(&self.storage.downloads_path());
-                            self.show_toast(&format!("Media download failed: {e}"), ToastKind::Error);
+                            if was_canceled || e.to_ascii_lowercase().contains("canceled") {
+                                self.show_toast("Media download canceled.", ToastKind::Info);
+                            } else {
+                                self.show_toast(&format!("Media download failed: {e}"), ToastKind::Error);
+                            }
                         }
                     }
+                    self.sync_dl_pill_layout();
                 }
                 AsyncResult::FilterListsUpdated { manual, result } => {
                     self.filter_lists_busy = false;
@@ -3949,6 +4145,18 @@ impl App {
                 WebViewEvent::AudioStateChanged { tab_id, playing, muted } => { if let Some(t) = self.tabs.by_id_mut(tab_id) { t.is_playing_audio = playing; t.is_muted = muted; } need_paint = true; }
                 WebViewEvent::DownloadUpdated { id, filename, path, url, received, total, state } => {
                     let prev_state = self.downloads.items.iter().find(|d| d.id == id).map(|d| d.state);
+                    if prev_state.is_none()
+                        && state == crate::downloads::DownloadState::InProgress
+                        && id < 1_000_000
+                    {
+                        self.downloads.remove_retried_entry(
+                            &mut self.pending_dl_retries,
+                            id,
+                            &url,
+                            &filename,
+                            crate::downloads::now_millis_epoch(),
+                        );
+                    }
                     let disp_name = if !filename.is_empty() {
                         filename.clone()
                     } else {
@@ -3966,7 +4174,8 @@ impl App {
                             &format!("{} ({})", disp_name, crate::downloads::format_bytes(received.max(total))),
                         );
                     }
-                    if !self.panel_open && state == crate::downloads::DownloadState::InProgress { self.panel_open = true; self.panel_tab = PanelTab::Downloads; self.update_layout(); }
+                    if !self.panel_open && prev_state.is_none() && state == crate::downloads::DownloadState::InProgress { self.panel_open = true; self.panel_tab = PanelTab::Downloads; self.update_layout(); }
+                    self.sync_dl_pill_layout();
                     need_paint = true;
                 }
                 WebViewEvent::AskDownloadPath { prompt_id, suggested_name } => {
@@ -4055,11 +4264,7 @@ impl App {
                 let queue = Arc::clone(&self.async_queue);
                 let hwnd_raw = self.hwnd.0 as isize;
                 std::thread::spawn(move || {
-                    let joined = segments.join("\n||KRYON||\n");
-                    let res = translate_text(&joined, &target).map(|out| {
-                        let parts: Vec<String> = out.split("||KRYON||").map(|s| s.trim().to_string()).collect();
-                        if parts.len() == segments.len() { parts } else { segments.iter().map(|s| translate_text(s, &target).unwrap_or_else(|_| s.clone())).collect() }
-                    });
+                    let res = translate_segments_batched(&segments, &target, 1600);
                     if let Ok(mut q) = queue.lock() { q.push_back(AsyncResult::PageTranslated { tab_id, result: res }); }
                     unsafe { let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_ASYNC_RESULT, WPARAM(0), LPARAM(0)); }
                 });
@@ -4124,8 +4329,18 @@ impl App {
 
     fn handle_panel_action(&mut self, action: PanelAction) {
         match action {
-            PanelAction::SwitchTab(t) => { self.panel_tab = t; self.panel_scroll = 0; }
-            PanelAction::Close => { self.panel_open = false; self.update_layout(); }
+            PanelAction::SwitchTab(t) => {
+                self.panel_tab = t;
+                self.panel_scroll = 0;
+                self.panel_bm_drag = None;
+                self.panel_bm_slots.borrow_mut().clear();
+            }
+            PanelAction::Close => {
+                self.panel_open = false;
+                self.panel_bm_drag = None;
+                self.panel_bm_slots.borrow_mut().clear();
+                self.update_layout();
+            }
             PanelAction::OpenUrl(url) => self.navigate_active(&url),
             PanelAction::AddCurrentBookmark => self.toggle_bookmark_active(),
             PanelAction::RemoveBookmark(i) => { self.bookmarks.remove(i); let _ = self.bookmarks.save(&self.storage.bookmarks_path()); self.update_layout(); }
@@ -4136,9 +4351,101 @@ impl App {
             }
             PanelAction::RemoveHistory(i) => { self.history.remove(i); let _ = self.history.save(&self.storage.history_path()); }
             PanelAction::ClearHistory => { self.history.clear(); let _ = self.history.save(&self.storage.history_path()); }
-            PanelAction::PauseDownload(id) => self.engine.pause_download(id),
-            PanelAction::ResumeDownload(id) => self.engine.resume_download(id),
-            PanelAction::CancelDownload(id) => self.engine.cancel_download(id),
+            PanelAction::PauseDownload(id) => {
+                if let Some(job) = self.media_jobs.get(&id) {
+                    job.pause();
+                    if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == id) {
+                        item.state = crate::downloads::DownloadState::Paused;
+                    }
+                    let _ = self.downloads.save(&self.storage.downloads_path());
+                    self.sync_dl_pill_layout();
+                    self.invalidate();
+                } else {
+                    self.engine.pause_download(id);
+                }
+            }
+            PanelAction::ResumeDownload(id) => {
+                if let Some(job) = self.media_jobs.get(&id) {
+                    job.resume();
+                    if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == id) {
+                        item.state = crate::downloads::DownloadState::InProgress;
+                    }
+                    let _ = self.downloads.save(&self.storage.downloads_path());
+                    self.sync_dl_pill_layout();
+                    self.invalidate();
+                } else {
+                    self.engine.resume_download(id);
+                }
+            }
+            PanelAction::CancelDownload(id) => {
+                if let Some(job) = self.media_jobs.get(&id) {
+                    job.cancel();
+                    if let Some(item) = self.downloads.items.iter_mut().find(|d| d.id == id) {
+                        item.state = crate::downloads::DownloadState::Interrupted;
+                    }
+                    let _ = self.downloads.save(&self.storage.downloads_path());
+                    self.sync_dl_pill_layout();
+                    self.invalidate();
+                } else {
+                    self.engine.cancel_download(id);
+                }
+            }
+            PanelAction::RetryDownload(id) => {
+                let info = self.downloads.items.iter().find(|d| d.id == id).map(|d| (d.url.clone(), d.filename.clone()));
+                if let Some((url, filename)) = info {
+                    if !url.is_empty() {
+                        if id >= 1_000_000 {
+                            self.downloads.remove(id);
+                            let dl_id = self.next_media_dl_id;
+                            self.next_media_dl_id += 1;
+                            let dest_dir = self.config.effective_download_dir();
+                            let disp_name = filename.clone();
+                            self.downloads.add_or_update(dl_id, disp_name.clone(), String::new(), url.clone(), 0, 0, crate::downloads::DownloadState::InProgress);
+                            let _ = self.downloads.save(&self.storage.downloads_path());
+                            self.show_toast(&format!("Retrying {}...", disp_name), ToastKind::Info);
+                            let job = crate::media::MediaJob::new();
+                            self.media_jobs.insert(dl_id, Arc::clone(&job));
+                            let queue = Arc::clone(&self.async_queue);
+                            let hwnd_raw = self.hwnd.0 as isize;
+                            std::thread::spawn(move || {
+                                let res = crate::media::download_media_to_dir_with_job(&url, &disp_name, &dest_dir, &job);
+                                if let Ok(mut q) = queue.lock() {
+                                    q.push_back(AsyncResult::MediaDownloaded {
+                                        id: dl_id,
+                                        filename: disp_name,
+                                        url,
+                                        result: res,
+                                    });
+                                }
+                                unsafe {
+                                    let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_ASYNC_RESULT, WPARAM(0), LPARAM(0));
+                                }
+                            });
+                        } else {
+                            let (tid, is_priv, is_internal) = {
+                                let t = self.tabs.active();
+                                (t.id, t.is_private, is_internal_url(&t.url))
+                            };
+                            self.pending_dl_retries.retain(|(old_id, _, _)| *old_id != id);
+                            self.pending_dl_retries.push((id, url.clone(), crate::downloads::now_millis_epoch()));
+                            self.show_toast(&format!("Retrying {}...", filename), ToastKind::Info);
+                            self.engine.open_url(tid, &url, is_priv, self.layout.content, !is_internal);
+                        }
+                        self.sync_dl_pill_layout();
+                        self.invalidate();
+                    }
+                }
+            }
+            PanelAction::RemoveDownload(id) => {
+                if let Some(job) = self.media_jobs.remove(&id) {
+                    job.cancel();
+                }
+                self.pending_dl_retries.retain(|(old_id, _, _)| *old_id != id);
+                self.downloads.remove(id);
+                let _ = self.downloads.save(&self.storage.downloads_path());
+                self.sync_dl_pill_layout();
+                self.invalidate();
+            }
             PanelAction::OpenDownload(path) => {
                 if is_executable_download(&path) {
                     let fname = Path::new(&path)
@@ -4163,7 +4470,7 @@ impl App {
                 unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(path), None, None, SW_SHOW); }
             }
             PanelAction::OpenDownloadFolder(path) => unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), w!("explorer.exe"), &HSTRING::from(format!("/select,\"{path}\"")), None, SW_SHOW); },
-            PanelAction::ClearDownloads => { self.downloads.clear_finished(); let _ = self.downloads.save(&self.storage.downloads_path()); }
+            PanelAction::ClearDownloads => { self.downloads.clear_finished(); let _ = self.downloads.save(&self.storage.downloads_path()); self.sync_dl_pill_layout(); }
             PanelAction::AddPassword => {
                 if self.passwords.load_error.is_some() {
                     self.show_toast(tr(self.lang, "toast_vault_locked"), ToastKind::Error);
@@ -4275,12 +4582,14 @@ impl App {
                     self.downloads.add_or_update(dl_id, disp_name.clone(), String::new(), item.url.clone(), 0, 0, crate::downloads::DownloadState::InProgress);
                     let _ = self.downloads.save(&self.storage.downloads_path());
                     self.show_toast(&format!("Downloading {}...", disp_name), ToastKind::Info);
+                    let job = crate::media::MediaJob::new();
+                    self.media_jobs.insert(dl_id, Arc::clone(&job));
                     let queue = Arc::clone(&self.async_queue);
                     let hwnd_raw = self.hwnd.0 as isize;
                     std::thread::spawn(move || {
                         let res = match chosen_path {
-                            Some(p) => crate::media::download_media_to_path(&item.url, &p),
-                            None => crate::media::download_media_to_dir(&item.url, &item.filename, &dest_dir),
+                            Some(p) => crate::media::download_media_to_path_with_job(&item.url, &p, &job),
+                            None => crate::media::download_media_to_dir_with_job(&item.url, &item.filename, &dest_dir, &job),
                         };
                         if let Ok(mut q) = queue.lock() {
                             q.push_back(AsyncResult::MediaDownloaded {
@@ -4345,6 +4654,7 @@ impl App {
                         tab.title = title;
                     }
                 }
+                self.apply_rtl_direction();
                 self.apply_cue_banner();
                 self.update_window_title();
                 let _ = self.config.save(&self.storage);
@@ -4619,7 +4929,7 @@ impl App {
     fn save_state_on_close(&mut self) {
         let has_other = self.webapp.is_none()
             && crate::instance::has_other_instance_window(&self.storage.root, self.hwnd);
-        if self.webapp.is_none() && (!self.is_secondary_window || !has_other) {
+        if self.webapp.is_none() && !self.is_private_window && (!self.is_secondary_window || !has_other) {
             let mut ws = WindowState::load(&self.storage.window_state_path());
             unsafe {
                 let zoomed = IsZoomed(self.hwnd).as_bool();
@@ -4763,6 +5073,332 @@ impl App {
                 insert_before,
             },
         )
+    }
+
+    fn compute_panel_bm_drag_target(
+        &self,
+        drag: &PanelBmDragState,
+    ) -> (PanelBmDragVisual, PanelBmDropAction) {
+        let mut vis = PanelBmDragVisual::default();
+        if !drag.active {
+            return (vis, PanelBmDropAction::None);
+        }
+        vis.dragging = Some(drag.src.clone());
+        let slots = self.panel_bm_slots.borrow();
+        if slots.is_empty() {
+            return (vis, PanelBmDropAction::None);
+        }
+        let y = drag.cur_y;
+        let line_left = self.layout.side_panel.left + scale(12, self.effective_dpi());
+        let line_right = self.layout.side_panel.right - scale(18, self.effective_dpi());
+
+        let to_top_entry = |item: &PanelBmDragItem| match item {
+            PanelBmDragItem::Bookmark(idx) => BookmarkBarEntry::Bookmark(*idx),
+            PanelBmDragItem::Folder(name) => BookmarkBarEntry::Folder(name.clone()),
+        };
+
+        // 1. Check if pointer is directly inside a slot
+        for (si, slot) in slots.iter().enumerate() {
+            if y < slot.rect.top || y >= slot.rect.bottom {
+                continue;
+            }
+            let h = (slot.rect.bottom - slot.rect.top).max(1);
+            let rel_y = y - slot.rect.top;
+            let mid = (slot.rect.top + slot.rect.bottom) / 2;
+
+            match (&drag.src, &slot.item) {
+                // Dragging a bookmark onto a folder header
+                (PanelBmDragItem::Bookmark(bm_idx), PanelBmDragItem::Folder(folder_name)) => {
+                    let top_band = h / 5;
+                    let bot_band = h - h / 5;
+                    if rel_y >= top_band && rel_y < bot_band {
+                        // Middle 60% -> drop INTO folder
+                        vis.highlight_folder = Some(folder_name.clone());
+                        return (
+                            vis,
+                            PanelBmDropAction::MoveToFolder {
+                                bm_idx: *bm_idx,
+                                folder: folder_name.clone(),
+                            },
+                        );
+                    }
+                    let before = rel_y < top_band;
+                    if before {
+                        vis.drop_line = Some((line_left, line_right, slot.rect.top - 2));
+                        return (
+                            vis,
+                            PanelBmDropAction::ReorderTop {
+                                src: BookmarkBarEntry::Bookmark(*bm_idx),
+                                insert_before: Some(BookmarkBarEntry::Folder(folder_name.clone())),
+                            },
+                        );
+                    } else {
+                        vis.drop_line = Some((line_left, line_right, slot.rect.bottom + 2));
+                        let next_top = slots[si + 1..]
+                            .iter()
+                            .find(|s| s.parent_folder.is_empty())
+                            .map(|s| to_top_entry(&s.item));
+                        return (
+                            vis,
+                            PanelBmDropAction::ReorderTop {
+                                src: BookmarkBarEntry::Bookmark(*bm_idx),
+                                insert_before: next_top,
+                            },
+                        );
+                    }
+                }
+                // Dragging a folder onto another folder header
+                (PanelBmDragItem::Folder(src_folder), PanelBmDragItem::Folder(target_folder)) => {
+                    if src_folder.eq_ignore_ascii_case(target_folder) {
+                        return (vis, PanelBmDropAction::None);
+                    }
+                    if y < mid {
+                        vis.drop_line = Some((line_left, line_right, slot.rect.top - 2));
+                        return (
+                            vis,
+                            PanelBmDropAction::ReorderTop {
+                                src: BookmarkBarEntry::Folder(src_folder.clone()),
+                                insert_before: Some(BookmarkBarEntry::Folder(target_folder.clone())),
+                            },
+                        );
+                    } else {
+                        vis.drop_line = Some((line_left, line_right, slot.rect.bottom + 2));
+                        let next_top = slots[si + 1..]
+                            .iter()
+                            .find(|s| s.parent_folder.is_empty())
+                            .map(|s| to_top_entry(&s.item));
+                        return (
+                            vis,
+                            PanelBmDropAction::ReorderTop {
+                                src: BookmarkBarEntry::Folder(src_folder.clone()),
+                                insert_before: next_top,
+                            },
+                        );
+                    }
+                }
+                // Dragging a folder onto a root bookmark
+                (PanelBmDragItem::Folder(src_folder), PanelBmDragItem::Bookmark(target_idx))
+                    if slot.parent_folder.is_empty() =>
+                {
+                    if y < mid {
+                        vis.drop_line = Some((line_left, line_right, slot.rect.top - 2));
+                        return (
+                            vis,
+                            PanelBmDropAction::ReorderTop {
+                                src: BookmarkBarEntry::Folder(src_folder.clone()),
+                                insert_before: Some(BookmarkBarEntry::Bookmark(*target_idx)),
+                            },
+                        );
+                    } else {
+                        vis.drop_line = Some((line_left, line_right, slot.rect.bottom + 2));
+                        let next_top = slots[si + 1..]
+                            .iter()
+                            .find(|s| s.parent_folder.is_empty())
+                            .map(|s| to_top_entry(&s.item));
+                        return (
+                            vis,
+                            PanelBmDropAction::ReorderTop {
+                                src: BookmarkBarEntry::Folder(src_folder.clone()),
+                                insert_before: next_top,
+                            },
+                        );
+                    }
+                }
+                // Dragging a bookmark onto another bookmark
+                (PanelBmDragItem::Bookmark(src_idx), PanelBmDragItem::Bookmark(target_idx)) => {
+                    if src_idx == target_idx {
+                        return (vis, PanelBmDropAction::None);
+                    }
+                    let before = y < mid;
+                    let drop_y = if before {
+                        slot.rect.top - 2
+                    } else {
+                        slot.rect.bottom + 2
+                    };
+                    let indent = if slot.parent_folder.is_empty() {
+                        0
+                    } else {
+                        scale(10, self.effective_dpi())
+                    };
+                    vis.drop_line = Some((line_left + indent, line_right, drop_y));
+
+                    let target_folder = &slot.parent_folder;
+                    if target_folder.is_empty() {
+                        // Moving/reordering at root
+                        let insert_before = if before {
+                            Some(BookmarkBarEntry::Bookmark(*target_idx))
+                        } else {
+                            slots[si + 1..]
+                                .iter()
+                                .find(|s| s.parent_folder.is_empty())
+                                .map(|s| to_top_entry(&s.item))
+                        };
+                        return (
+                            vis,
+                            PanelBmDropAction::ReorderTop {
+                                src: BookmarkBarEntry::Bookmark(*src_idx),
+                                insert_before,
+                            },
+                        );
+                    } else if drag.src_parent_folder.eq_ignore_ascii_case(target_folder) {
+                        // Reordering inside same folder
+                        let src_url = self
+                            .bookmarks
+                            .items
+                            .get(*src_idx)
+                            .map(|b| b.url.clone())
+                            .unwrap_or_default();
+                        let target_url = self
+                            .bookmarks
+                            .items
+                            .get(*target_idx)
+                            .map(|b| b.url.clone());
+                        let insert_before_url = if before {
+                            target_url
+                        } else {
+                            slots[si + 1..]
+                                .iter()
+                                .find(|s| s.parent_folder.eq_ignore_ascii_case(target_folder))
+                                .and_then(|s| match s.item {
+                                    PanelBmDragItem::Bookmark(idx) => {
+                                        self.bookmarks.items.get(idx).map(|b| b.url.clone())
+                                    }
+                                    _ => None,
+                                })
+                        };
+                        return (
+                            vis,
+                            PanelBmDropAction::ReorderInFolder {
+                                folder: target_folder.clone(),
+                                src_url,
+                                insert_before_url,
+                            },
+                        );
+                    } else {
+                        // Moving bookmark into another folder at target position
+                        let target_url = self
+                            .bookmarks
+                            .items
+                            .get(*target_idx)
+                            .map(|b| b.url.clone());
+                        let insert_before_url = if before {
+                            target_url
+                        } else {
+                            slots[si + 1..]
+                                .iter()
+                                .find(|s| s.parent_folder.eq_ignore_ascii_case(target_folder))
+                                .and_then(|s| match s.item {
+                                    PanelBmDragItem::Bookmark(idx) => {
+                                        self.bookmarks.items.get(idx).map(|b| b.url.clone())
+                                    }
+                                    _ => None,
+                                })
+                        };
+                        return (
+                            vis,
+                            PanelBmDropAction::MoveToFolderAndReorder {
+                                bm_idx: *src_idx,
+                                folder: target_folder.clone(),
+                                insert_before_url,
+                            },
+                        );
+                    }
+                }
+                _ => return (vis, PanelBmDropAction::None),
+            }
+        }
+
+        // 2. Pointer is in the gap above/below slots -> drop at first or last top-level position
+        let first = slots.first().unwrap();
+        let last = slots.last().unwrap();
+        if y < first.rect.top {
+            vis.drop_line = Some((line_left, line_right, first.rect.top - 2));
+            return (
+                vis,
+                PanelBmDropAction::ReorderTop {
+                    src: to_top_entry(&drag.src),
+                    insert_before: Some(to_top_entry(&first.item)),
+                },
+            );
+        }
+        if y >= last.rect.bottom {
+            vis.drop_line = Some((line_left, line_right, last.rect.bottom + 2));
+            return (
+                vis,
+                PanelBmDropAction::ReorderTop {
+                    src: to_top_entry(&drag.src),
+                    insert_before: None,
+                },
+            );
+        }
+
+        (vis, PanelBmDropAction::None)
+    }
+
+    fn apply_panel_bm_drop(&mut self, action: PanelBmDropAction) -> bool {
+        match action {
+            PanelBmDropAction::None => false,
+            PanelBmDropAction::ReorderTop { src, insert_before } => {
+                // If dragging a bookmark out of a folder to root, clear its folder first
+                if let BookmarkBarEntry::Bookmark(bm_idx) = src {
+                    if let Some(bm) = self.bookmarks.items.get(bm_idx) {
+                        if !bm.folder.trim().is_empty() {
+                            self.bookmarks.move_bookmark_to_folder(bm_idx, "");
+                        }
+                    }
+                }
+                self.bookmarks
+                    .reorder_top_entry(&src, insert_before.as_ref())
+            }
+            PanelBmDropAction::ReorderInFolder {
+                folder,
+                src_url,
+                insert_before_url,
+            } => self.bookmarks.reorder_bookmark_in_folder(
+                &folder,
+                &src_url,
+                insert_before_url.as_deref(),
+            ),
+            PanelBmDropAction::MoveToFolder { bm_idx, folder } => {
+                let ok = self.bookmarks.move_bookmark_to_folder(bm_idx, &folder);
+                if ok && !folder.is_empty() {
+                    self.config
+                        .empty_bookmark_folders
+                        .retain(|f| !f.eq_ignore_ascii_case(&folder));
+                    let _ = self.config.save(&self.storage);
+                }
+                ok
+            }
+            PanelBmDropAction::MoveToFolderAndReorder {
+                bm_idx,
+                folder,
+                insert_before_url,
+            } => {
+                let src_url = self
+                    .bookmarks
+                    .items
+                    .get(bm_idx)
+                    .map(|b| b.url.clone())
+                    .unwrap_or_default();
+                let moved = self.bookmarks.move_bookmark_to_folder(bm_idx, &folder);
+                if moved && !folder.is_empty() {
+                    self.config
+                        .empty_bookmark_folders
+                        .retain(|f| !f.eq_ignore_ascii_case(&folder));
+                    let _ = self.config.save(&self.storage);
+                }
+                let reordered = if !src_url.is_empty() {
+                    self.bookmarks.reorder_bookmark_in_folder(
+                        &folder,
+                        &src_url,
+                        insert_before_url.as_deref(),
+                    )
+                } else {
+                    false
+                };
+                moved || reordered
+            }
+        }
     }
 
     fn open_bookmark_overflow_popup(&mut self) {
@@ -5043,7 +5679,9 @@ impl App {
                                         .filter(|d| d.active)
                                         .map(|d| self.compute_bookmark_drag_target(d).0)
                                 });
-                            paint_chrome(buf.hdc(), &canvas, &self.assets, &self.layout, &self.theme, self.lang, &self.config, &self.tabs, &self.bookmarks, &self.extensions, &self.ext_icons, &self.tab_favicons, &self.host_favicons, self.account.as_ref(), self.account_avatar_img.as_ref(), self.hover, self.pressed, self.edit_focused, is_bm, is_max, ram_total.round() as u32, mem_ratio, self.vtab_scroll, self.panel_open, self.load_progress, self.load_fade, self.load_phase, self.reload_kick, drag_vis.as_ref());
+                            let dl_summary = self.downloads.toolbar_summary();
+                            let vpn_snap = self.vpn.snapshot();
+                            paint_chrome(buf.hdc(), &canvas, &self.assets, &self.layout, &self.theme, self.lang, &self.config, &self.tabs, &self.bookmarks, &self.extensions, &self.ext_icons, &self.tab_favicons, &self.host_favicons, self.account.as_ref(), self.account_avatar_img.as_ref(), self.hover, self.pressed, self.edit_focused, is_bm, is_max, ram_total.round() as u32, mem_ratio, self.vtab_scroll, self.panel_open, self.load_progress, self.load_fade, self.load_phase, self.reload_kick, dl_summary, &vpn_snap.status, vpn_snap.rx_bytes, vpn_snap.tx_bytes, drag_vis.as_ref());
 
                             if is_newtab_url(&active_url) {
                                 paint_start_page(buf.hdc(), &canvas, &self.assets, &self.layout, &self.theme, self.lang, &self.config, &self.bookmarks, self.custom_wp_img.as_ref(), self.hover, self.tabs.active().is_private, mem_ratio);
@@ -5101,18 +5739,27 @@ impl App {
                             }
 
                             if self.panel_open && !self.fullscreen {
+                                self.sync_media_job_progress();
                                 let detected_media = self.tab_media.get(&self.tabs.active().id).map(|v| v.as_slice()).unwrap_or(&[]);
-                                let (hits, max_s) = paint_side_panel(
+                                let pbm_vis = self
+                                    .panel_bm_drag
+                                    .as_ref()
+                                    .filter(|d| d.active)
+                                    .map(|d| self.compute_panel_bm_drag_target(d).0);
+                                let (hits, max_s, bm_slots) = paint_side_panel(
                                     buf.hdc(), &canvas, &self.assets, self.layout.side_panel, eff_dpi, &self.theme, self.lang,
                                     self.panel_tab, self.panel_scroll, self.panel_hover_idx, &self.config, &self.bookmarks, &self.collapsed_bm_folders,
                                     &self.history, &self.downloads, &self.passwords, &self.notes, &self.extensions,
                                     &self.translate_output, self.translate_busy, self.ext_busy, &self.media_status, detected_media, self.engine.rule_count(),
+                                    pbm_vis.as_ref(),
                                 );
                                 *self.panel_hits.borrow_mut() = hits;
+                                *self.panel_bm_slots.borrow_mut() = bm_slots;
                                 self.panel_max_scroll = max_s;
                                 if self.panel_scroll > max_s { self.panel_scroll = max_s; }
                             } else {
                                 self.panel_hits.borrow_mut().clear();
+                                self.panel_bm_slots.borrow_mut().clear();
                                 self.panel_max_scroll = 0;
                             }
                         }
@@ -5178,6 +5825,10 @@ impl App {
                 self.open_extension_popup_for(i, anchor);
             }
             HitTarget::ExtensionsBtn => { let r = self.layout.extensions_btn; self.open_popup_at(&r, true, false, PopupKind::Extensions); }
+            HitTarget::VpnBtn => {
+                let r = self.layout.vpn_btn;
+                self.open_popup_at(&r, false, false, PopupKind::VpnMenu(self.vpn.snapshot()));
+            }
             HitTarget::ProfileBtn => {
                 self.profiles = crate::profiles::ProfileStore::load(&self.storage.base_root);
                 let r = self.layout.profile_btn;
@@ -5568,6 +6219,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     return LRESULT(0);
                 }
             }
+            let pbm_drag_update = if let Some(ref mut drag) = app.panel_bm_drag {
+                drag.cur_x = x;
+                drag.cur_y = y;
+                let just_started = !drag.active
+                    && ((x - drag.start_x).abs() > thresh || (y - drag.start_y).abs() > thresh);
+                if just_started {
+                    drag.active = true;
+                }
+                Some((just_started, drag.active))
+            } else {
+                None
+            };
+            if let Some((just_started, is_active)) = pbm_drag_update {
+                if just_started {
+                    app.hide_overlays();
+                }
+                if is_active {
+                    app.invalidate();
+                    return LRESULT(0);
+                }
+            }
             if let Some(ref mut tour) = app.welcome_tour {
                 let tour_dirty = tour.on_mouse_move(x, y);
                 app.hover = HitTarget::None;
@@ -5693,6 +6365,35 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         });
                         let _ = SetCapture(hwnd);
                     }
+                    HitTarget::SidePanelArea
+                        if app.panel_open && app.panel_tab == PanelTab::Bookmarks =>
+                    {
+                        let hit_delete = app
+                            .panel_hits
+                            .borrow()
+                            .iter()
+                            .any(|h| contains(&h.rect, x, y) && matches!(h.action, PanelAction::RemoveBookmark(_) | PanelAction::AddCurrentBookmark));
+                        if !hit_delete {
+                            let found_slot = app
+                                .panel_bm_slots
+                                .borrow()
+                                .iter()
+                                .find(|s| contains(&s.rect, x, y))
+                                .cloned();
+                            if let Some(slot) = found_slot {
+                                app.panel_bm_drag = Some(PanelBmDragState {
+                                    src: slot.item,
+                                    src_parent_folder: slot.parent_folder,
+                                    start_x: x,
+                                    start_y: y,
+                                    cur_x: x,
+                                    cur_y: y,
+                                    active: false,
+                                });
+                                let _ = SetCapture(hwnd);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -5752,12 +6453,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     return LRESULT(0);
                 }
             }
+            if let Some(mut drag) = app.panel_bm_drag.take() {
+                let _ = ReleaseCapture();
+                drag.cur_x = x;
+                drag.cur_y = y;
+                if drag.active {
+                    let (_, drop_action) = app.compute_panel_bm_drag_target(&drag);
+                    if app.apply_panel_bm_drop(drop_action) {
+                        let _ = app.bookmarks.save(&app.storage.bookmarks_path());
+                        app.update_layout();
+                    }
+                    app.invalidate();
+                    return LRESULT(0);
+                }
+            }
             app.on_click(x, y);
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
             let changed = app.tab_drag.take().is_some()
                 || app.bm_drag.take().is_some()
+                || app.panel_bm_drag.take().is_some()
                 || app.pressed != HitTarget::None;
             app.pressed = HitTarget::None;
             if changed {
@@ -5825,6 +6541,34 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_TIMER => {
+            if wparam.0 == TIMER_VPN_STATUS {
+                let snap = app.vpn.snapshot();
+                let cur = snap.status;
+                let traffic = (snap.rx_bytes, snap.tx_bytes);
+                if cur != app.last_vpn_status {
+                    match &cur {
+                        crate::vpn::VpnStatus::Connected => {
+                            app.show_toast(&format!("WireGuard VPN connected ({})", snap.active_profile_name), ToastKind::Success);
+                        }
+                        crate::vpn::VpnStatus::Error(err) => {
+                            app.show_toast(&format!("VPN error: {err}"), ToastKind::Error);
+                        }
+                        _ => {}
+                    }
+                    let was_conn = app.last_vpn_status.is_connected();
+                    let is_conn = cur.is_connected();
+                    app.last_vpn_status = cur;
+                    app.last_vpn_traffic = traffic;
+                    if was_conn != is_conn {
+                        app.update_layout();
+                    }
+                    app.invalidate();
+                } else if cur.is_connected() && traffic != app.last_vpn_traffic {
+                    app.last_vpn_traffic = traffic;
+                    app.invalidate();
+                }
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_TOUR_ANIM {
                 app.tick_tour_anim();
                 return LRESULT(0);
@@ -5917,6 +6661,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 if app.config.memory_limit_mb > 0 && app.engine.memory_usage_mb().1 > app.config.memory_limit_mb as f64 {
                     app.douse_other_tabs_now();
+                    need_paint = true;
+                }
+                if !app.media_jobs.is_empty() {
+                    app.sync_media_job_progress();
                     need_paint = true;
                 }
                 if need_paint { app.invalidate(); }

@@ -199,6 +199,24 @@ impl ProfileStore {
         }
         cmd.spawn().map(|_| ())
     }
+
+    pub fn spawn_private_window(profile_id: &str, url: Option<&str>) -> std::io::Result<()> {
+        let exe = std::env::current_exe()?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--private");
+        if profile_id != DEFAULT_PROFILE_ID {
+            if let Some(clean) = sanitize_profile_id(profile_id) {
+                cmd.arg(format!("--profile={clean}"));
+            }
+        }
+        if let Some(u) = url {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() && !crate::config::is_internal_url(trimmed) {
+                cmd.arg(trimmed);
+            }
+        }
+        cmd.spawn().map(|_| ())
+    }
 }
 
 #[cfg(test)]

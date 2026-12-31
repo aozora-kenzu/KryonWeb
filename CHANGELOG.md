@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-31
+Built-in WireGuard VPN and Toolbar Icon Polish
+
+### Added
+- **Built-in Userspace WireGuard VPN (`src/vpn.rs`, `Cargo.toml`):** Added zero-UAC WireGuard VPN tunneling powered by `boringtun` (`0.7`) and `smoltcp` (`0.12`) with local loopback HTTP proxy routing for WebView2, live upload/download traffic counters, and DPAPI-encrypted profile storage (`data/vpn.bin`).
+- **Official WireGuard Icon (`assets/icons/wireguard.svg`):** Embedded the official WireGuard SVG logo for the toolbar VPN button and UI.
+
+### Changed
+- **Toolbar Traffic & Icon Alignment Polish:** Refined spacing around live VPN traffic counters and adjusted toolbar icon positioning for balanced visual alignment.
+
 ## [1.0.4] - 2026-12-31
 Bookmarks Bar Drag-and-Drop, Nested Context Menus, and Spacing Polish
 

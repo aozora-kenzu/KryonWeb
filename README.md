@@ -2,7 +2,7 @@
   <img src="assets/logo.png" width="96" alt="KryonWeb Icon" />
 </p>
 
-<h1 align="center">KryonWeb v1 (v1.0.4)</h1>
+<h1 align="center">KryonWeb v2 (v2.0.0)</h1>
 
 <p align="center">
   Fast, lightweight, privacy-focused Windows desktop web browser built with Rust, Win32/GDI+, and Microsoft Edge WebView2.
@@ -57,6 +57,7 @@
 - **4-Step First-Run Welcome Tour:** Frameless DPI-aware onboarding with cached aurora backdrop, 50-particle animation, instant **12-language pill switcher** (`EN`, `ID`, `ES`, `ZH`, `VI`, `RU`, `JA`, `KO`, `DE`, `FR`, `PT`, `AR`), live wallpaper/theme/`AMOLED` preview, search & memory limit preferences, and **Replay** trigger in *Settings → About*.
 - **Lean Native Footprint (~4.6 MB Self-Contained):** Single native host binary powered by GDI+ double-buffered rendering, **16 compressed `1600×900` WebP wallpapers + Dynamic Sky + Blank**, built-in **BotSec Password Manager v2.0.0**, and embedded **Hugeicons** SVGs (zero CDN), running with `asInvoker` (zero UAC elevation) in both Portable and Installer modes.
 - **MV3 Shield, HTTPS-First & Smart Auto-Dark:** Built-in **EasyList + EasyPrivacy MV3 `declarativeNetRequest` compiler** (`ads.json` + `hide.css`) with pre-load YouTube player response ad scrubbing, post-load Shield blocked counter, anti-adblock overlay dismisser, **HTTPS-First** auto-upgrade with fallback, and luminance-aware **Smart Auto-Dark** (`Emulation.setAutoDarkModeOverride` + `SetPreferredColorScheme`).
+- **Built-in WireGuard VPN (Userspace):** Zero-UAC WireGuard tunnel powered by `boringtun` + `smoltcp` with an official WireGuard SVG toolbar icon, DPAPI-encrypted profile storage (`data/vpn.bin`), and live traffic indicators directly in the browser header.
 - **Privacy, DoH & Hardened Password Vault:** 8 DNS-over-HTTPS presets, `Ember tab` auto-expiring private tabs with per-PID isolated folders, native Windows notifications, Windows DPAPI-encrypted password vault with masked password prompt (`ES_PASSWORD`), strict origin-checked autofill, automatic 30-second clipboard cleanup, corrupt-file `.bak` protection, and custom in-app security confirmation before launching downloaded executables.
 - **Multi-Profile, Full Backup & Google Drive Sync:** Independent browser profiles (`--profile=<id>`), 1-file `.kryonbackup` full backup/restore, plus optional Google Sign-In (OAuth 2.0 PKCE loopback via rate-limited Cloudflare Worker `/token` relay) syncing bookmarks, history, and preferences to your own Google Drive `appDataFolder`.
 - **Accurate RAM Meter, Carbon Meter & Auto-Updater:** **Private Working Set** RAM meter matching Windows Task Manager, WebView2 memory tuning (`--process-per-site`, `SetMemoryUsageTargetLevel`, post-load V8 GC), **SWD v4 Carbon Footprint Meter**, `Force smooth animations` / `Reduced motion` CDP toggles, and GitHub Releases updater with `.sha256` verification and atomic self-replace without touching `data/`.
@@ -71,7 +72,7 @@
 
 ## Portable & Installer Setup
 
-- **Portable Mode (default):** Download `KryonWeb.exe` (or extract `KryonWeb-v1.0.4-win-x64-portable.zip`) into any writable folder and run it directly:
+- **Portable Mode (default):** Download `KryonWeb.exe` (or extract `KryonWeb-v2.0.0-win-x64-portable.zip`) into any writable folder and run it directly:
 
 ```text
 KryonWeb/
@@ -90,6 +91,7 @@ KryonWeb/
     |-- notes.json
     |-- passwords.vault      (Windows DPAPI-encrypted password vault)
     |-- account.vault        (Windows DPAPI-encrypted Google OAuth tokens)
+    |-- vpn.bin              (Windows DPAPI-encrypted WireGuard VPN profile)
     |-- shield/              (compiled EasyList/EasyPrivacy MV3 DNR package)
     |-- extensions.json
     |-- extensions/
@@ -114,7 +116,7 @@ build.bat --no-pause
 This runs the full workspace unit test suite (`cargo test --workspace`) and outputs:
 - `dist\win-x64\KryonWeb.exe` + `KryonWeb.exe.sha256`
 - `dist\win-x64\KryonWeb-Setup.exe` + `KryonWeb-Setup.exe.sha256`
-- `dist\win-x64\KryonWeb-v1.0.4-win-x64-portable.zip` + `KryonWeb-v1.0.4-win-x64-portable.zip.sha256`
+- `dist\win-x64\KryonWeb-v2.0.0-win-x64-portable.zip` + `KryonWeb-v2.0.0-win-x64-portable.zip.sha256`
 
 ## Solution Architecture
 

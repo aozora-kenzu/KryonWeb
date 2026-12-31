@@ -2,14 +2,32 @@ use crate::config::percent_encode;
 use crate::http::http_get_text;
 
 pub const TRANSLATE_LANGS: &[(&str, &str)] = &[
-    ("id", "Indonesian"),
     ("en", "English"),
-    ("es", "Spanish"),
-    ("zh-CN", "Chinese"),
-    ("ar", "Arabic"),
-    ("vi", "Vietnamese"),
-    ("ru", "Russian"),
-    ("ja", "Japanese"),
+    ("id", "Bahasa Indonesia"),
+    ("ms", "Bahasa Melayu"),
+    ("es", "Español"),
+    ("pt", "Português"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("it", "Italiano"),
+    ("nl", "Nederlands"),
+    ("pl", "Polski"),
+    ("cs", "Čeština"),
+    ("hu", "Magyar"),
+    ("tr", "Türkçe"),
+    ("ru", "Русский"),
+    ("uk", "Українська"),
+    ("ar", "العربية"),
+    ("he", "עברית"),
+    ("hi", "हिन्दी"),
+    ("th", "ไทย"),
+    ("vi", "Tiếng Việt"),
+    ("zh-CN", "简体中文"),
+    ("zh-TW", "繁體中文"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("sv", "Svenska"),
+    ("ro", "Română"),
 ];
 
 #[allow(dead_code)]
@@ -34,6 +52,50 @@ pub fn translate_text(text: &str, target_lang: &str) -> Result<String, String> {
     let body = http_get_text(&url)?;
     parse_translate_response(&body)
         .ok_or_else(|| "Unexpected translation response format".to_string())
+}
+
+/// Splits text segments into batches under `max_chars` so GET requests stay within URL limits.
+#[allow(dead_code)]
+pub fn translate_segments_batched(segments: &[String], target_lang: &str, max_chars: usize) -> Result<Vec<String>, String> {
+    if segments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sep = "\n\x1e\n";
+    let mut out = Vec::with_capacity(segments.len());
+    let mut batch: Vec<&str> = Vec::new();
+    let mut batch_len = 0usize;
+
+    let flush = |batch: &mut Vec<&str>, out: &mut Vec<String>| -> Result<(), String> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let joined = batch.join(sep);
+        let translated = translate_text(&joined, target_lang)?;
+        let parts: Vec<&str> = translated.split('\x1e').collect();
+        if parts.len() == batch.len() {
+            for p in parts {
+                out.push(p.trim().to_string());
+            }
+        } else {
+            for &item in batch.iter() {
+                out.push(translate_text(item, target_lang)?);
+            }
+        }
+        batch.clear();
+        Ok(())
+    };
+
+    for seg in segments {
+        let len = seg.len() + sep.len();
+        if !batch.is_empty() && batch_len + len > max_chars {
+            flush(&mut batch, &mut out)?;
+            batch_len = 0;
+        }
+        batch.push(seg.as_str());
+        batch_len += len;
+    }
+    flush(&mut batch, &mut out)?;
+    Ok(out)
 }
 
 pub fn parse_translate_response(json: &str) -> Option<String> {
@@ -114,5 +176,8 @@ mod tests {
     fn parses_translate_json_segments() {
         let sample = r#"[[["Halo ","Hello ",null,null,1],["dunia","world",null,null,1]],null,"en"]"#;
         assert_eq!(parse_translate_response(sample).as_deref(), Some("Halo dunia"));
+        assert!(TRANSLATE_LANGS.len() >= 26);
+        assert_eq!(target_label("he"), "עברית");
+        assert_eq!(target_label("zh-TW"), "繁體中文");
     }
 }

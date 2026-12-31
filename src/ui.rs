@@ -40,6 +40,7 @@ pub enum HitTarget {
     AdBlock,
     PinnedExtension(usize),
     ExtensionsBtn,
+    VpnBtn,
     ProfileBtn,
     HistoryBtn,
     DownloadsBtn,
@@ -142,6 +143,7 @@ pub struct LayoutRects {
     pub adblock: RECT,
     pub pinned_extensions: Vec<(usize, RECT)>,
     pub extensions_btn: RECT,
+    pub vpn_btn: RECT,
     pub profile_btn: RECT,
     pub media_btn: RECT,
     pub history_btn: RECT,
@@ -191,6 +193,8 @@ impl LayoutRects {
         vtab_hovered: bool,
         fullscreen: bool,
         webapp_mode: bool,
+        dl_pill_mode: u8,
+        vpn_show_traffic: bool,
     ) -> Self {
         let s = |v: i32| scale(v, dpi);
         if webapp_mode {
@@ -254,6 +258,7 @@ impl LayoutRects {
                 adblock: empty_rect(),
                 pinned_extensions: Vec::new(),
                 extensions_btn: empty_rect(),
+                vpn_btn: empty_rect(),
                 profile_btn: empty_rect(),
                 media_btn: empty_rect(),
                 history_btn: empty_rect(),
@@ -341,7 +346,14 @@ impl LayoutRects {
         };
         let adblock_w = s(50);
         let adblock = rect_xywh(lx + s(3), btn_y, adblock_w, btn_sz);
-        let left_cluster_right = adblock.right;
+        let vpn_btn = if tb.vpn {
+            let vpn_w = if vpn_show_traffic && width >= s(760) { s(142) } else { btn_sz };
+            let r = rect_xywh(adblock.right + s(3), btn_y, vpn_w, btn_sz);
+            r
+        } else {
+            empty_rect()
+        };
+        let left_cluster_right = if vpn_btn.right > vpn_btn.left { vpn_btn.right } else { adblock.right };
 
         let cap_w = s(38);
         let (win_close, win_max, win_min, sep_right_x, mut rx) = if horizontal_tabs {
@@ -368,7 +380,16 @@ impl LayoutRects {
             empty_rect()
         };
         let downloads_btn = if tb.downloads {
-            let r = rect_xywh(rx - btn_sz, btn_y, btn_sz, btn_sz);
+            let dl_w = if width >= s(720) {
+                match dl_pill_mode {
+                    2 => s(108),
+                    1 => s(68),
+                    _ => btn_sz,
+                }
+            } else {
+                btn_sz
+            };
+            let r = rect_xywh(rx - dl_w, btn_y, dl_w, btn_sz);
             rx = r.left - s(3);
             r
         } else {
@@ -930,6 +951,7 @@ impl LayoutRects {
             adblock,
             pinned_extensions,
             extensions_btn,
+            vpn_btn,
             profile_btn,
             media_btn,
             history_btn,
@@ -986,6 +1008,7 @@ impl LayoutRects {
                 if contains(prc, x, y) { return HitTarget::PinnedExtension(ext_idx); }
             }
             if self.extensions_btn.right > self.extensions_btn.left && contains(&self.extensions_btn, x, y) { return HitTarget::ExtensionsBtn; }
+            if self.vpn_btn.right > self.vpn_btn.left && contains(&self.vpn_btn, x, y) { return HitTarget::VpnBtn; }
             if self.profile_btn.right > self.profile_btn.left && contains(&self.profile_btn, x, y) { return HitTarget::ProfileBtn; }
             if self.media_btn.right > self.media_btn.left && contains(&self.media_btn, x, y) { return HitTarget::MediaBtn; }
             if self.history_btn.right > self.history_btn.left && contains(&self.history_btn, x, y) { return HitTarget::HistoryBtn; }
@@ -1151,6 +1174,10 @@ pub fn paint_chrome(
     load_fade: f32,
     load_phase: f32,
     reload_kick: f32,
+    download_state: crate::downloads::ToolbarDownloadSummary,
+    vpn_status: &crate::vpn::VpnStatus,
+    vpn_rx_bytes: u64,
+    vpn_tx_bytes: u64,
     drag_visual: Option<&TabDragVisual>,
 ) {
     let s = |v: i32| scale(v, layout.dpi) as f32;
@@ -1241,6 +1268,69 @@ pub fn paint_chrome(
         canvas.icon_shield(layout.adblock.left as f32 + s(15), center_y(&layout.adblock), s(13), stroke, shield_col, if config.adblock_enabled { 255 } else { 140 }, config.adblock_enabled);
         let cnt = if config.adblock_enabled { active_tab.blocked_count.to_string() } else { tr(lang, "disable").to_string() };
         draw_text_centered(hdc, assets.font_badge, &cnt, RECT { left: layout.adblock.left + scale(23, layout.dpi), top: layout.adblock.top, right: layout.adblock.right - scale(3, layout.dpi), bottom: layout.adblock.bottom }, shield_col);
+
+        // WireGuard VPN button + traffic pill (next to Ad & Tracker Shield)
+        if layout.vpn_btn.right > layout.vpn_btn.left {
+            let is_connected = vpn_status.is_connected();
+            let is_connecting = matches!(vpn_status, crate::vpn::VpnStatus::Connecting);
+            let is_error = matches!(vpn_status, crate::vpn::VpnStatus::Error(_));
+            let r = &layout.vpn_btn;
+            let is_pill = rect_w(r) > s(40) && is_connected;
+            let is_hov = hover == HitTarget::VpnBtn;
+            let green = Rgb::new(0x22, 0xC5, 0x5E);
+            let amber = Rgb::new(0xF5, 0x9E, 0x0B);
+            let icon_col = if is_connected {
+                green
+            } else if is_connecting {
+                amber
+            } else if is_error {
+                theme.danger
+            } else {
+                theme.text_primary
+            };
+            let icon_sz = s(15);
+            let icon_cx = r.left as f32 + s(14);
+            let vcy = center_y(r);
+            if is_pill {
+                let fill_alpha = if is_hov { 54 } else { 32 };
+                canvas.fill_round_rect(r.left as f32, r.top as f32, rect_w(r), rect_h(r), s(7), green, fill_alpha);
+                canvas.stroke_round_rect(r.left as f32 + 0.5, r.top as f32 + 0.5, rect_w(r) - 1.0, rect_h(r) - 1.0, s(7), 1.0, green, if is_hov { 170 } else { 110 });
+                canvas.icon_wireguard(icon_cx, vcy, icon_sz, green, 255);
+                let traffic = crate::vpn::format_traffic_compact(vpn_rx_bytes, vpn_tx_bytes);
+                draw_text_centered(
+                    hdc,
+                    assets.font_badge,
+                    &traffic,
+                    RECT {
+                        left: r.left + scale(27, layout.dpi),
+                        top: r.top,
+                        right: r.right - scale(7, layout.dpi),
+                        bottom: r.bottom,
+                    },
+                    green,
+                );
+            } else {
+                if is_connected {
+                    canvas.fill_round_rect(r.left as f32, r.top as f32, rect_w(r), rect_h(r), s(7), green, if is_hov { 54 } else { 38 });
+                } else {
+                    draw_icon_btn_bg(canvas, r, s(7), is_hov, theme);
+                }
+                canvas.icon_wireguard(icon_cx, vcy, icon_sz, icon_col, 235);
+                if is_connected || is_connecting || is_error {
+                    let dot_col = if is_connected {
+                        green
+                    } else if is_connecting {
+                        amber
+                    } else {
+                        theme.danger
+                    };
+                    let dx = r.right as f32 - s(6);
+                    let dy = r.bottom as f32 - s(6);
+                    canvas.fill_circle(dx, dy, s(4), theme.toolbar_bg, 255);
+                    canvas.fill_circle(dx, dy, s(3) - 0.3, dot_col, 255);
+                }
+            }
+        }
 
         // Centered Safari Address Pill
         let ox = layout.omnibox.left as f32;
@@ -1365,8 +1455,116 @@ pub fn paint_chrome(
             canvas.icon_history(center_x(&layout.history_btn), center_y(&layout.history_btn), s(13), stroke, theme.text_primary, 235);
         }
         if layout.downloads_btn.right > layout.downloads_btn.left {
-            draw_icon_btn_bg(canvas, &layout.downloads_btn, s(7), hover == HitTarget::DownloadsBtn, theme);
-            canvas.icon_download(center_x(&layout.downloads_btn), center_y(&layout.downloads_btn), s(13), stroke, theme.text_primary, 235);
+            let dl_active = download_state.active_count;
+            let dl_paused = download_state.paused_count;
+            let dl_frac = download_state.progress;
+            let dl_total = download_state.total_count();
+            let dl_col = if dl_active > 0 {
+                theme.accent
+            } else if dl_paused > 0 {
+                Rgb::new(0xF5, 0x9E, 0x0B)
+            } else {
+                theme.text_primary
+            };
+            let b = &layout.downloads_btn;
+            let is_pill = rect_w(b) > s(40) && dl_total > 0;
+            if is_pill {
+                let fill_alpha = if hover == HitTarget::DownloadsBtn { 44 } else { 26 };
+                canvas.fill_round_rect(b.left as f32, b.top as f32, rect_w(b), rect_h(b), s(8), dl_col, fill_alpha);
+                canvas.stroke_round_rect(b.left as f32 + 0.5, b.top as f32 + 0.5, rect_w(b) - 1.0, rect_h(b) - 1.0, s(8), 1.0, dl_col, 110);
+                canvas.icon_download(
+                    b.left as f32 + s(13),
+                    center_y(b) - s(2),
+                    s(12),
+                    stroke,
+                    dl_col,
+                    255,
+                );
+                if let Some(txt) = download_state.pill_text() {
+                    draw_text_ellipsis(
+                        hdc,
+                        assets.font_badge,
+                        &txt,
+                        RECT {
+                            left: b.left + scale(23, layout.dpi),
+                            top: b.top - scale(1, layout.dpi),
+                            right: b.right - scale(if dl_total > 1 { 16 } else { 6 }, layout.dpi),
+                            bottom: b.bottom - scale(2, layout.dpi),
+                        },
+                        theme.text_primary,
+                    );
+                }
+                let track_w = (rect_w(b) - s(14)).max(s(16));
+                let track_x = b.left as f32 + s(7);
+                let track_y = b.bottom as f32 - s(5);
+                let track_h = s(3).max(2.0);
+                canvas.fill_round_rect(track_x, track_y, track_w, track_h, track_h * 0.5, theme.border, 220);
+                let fill_w = (track_w * dl_frac.clamp(0.06, 1.0)).min(track_w);
+                if dl_active > 0 {
+                    canvas.fill_linear_gradient_round_rect(track_x, track_y, fill_w, track_h, track_h * 0.5, theme.accent, 255, theme.accent_secondary, 255, false);
+                } else {
+                    canvas.fill_round_rect(track_x, track_y, fill_w, track_h, track_h * 0.5, Rgb::new(0xF5, 0x9E, 0x0B), 255);
+                }
+                if dl_total > 1 {
+                    let badge_r = s(6).max(5.0);
+                    let bx = b.right as f32 - badge_r - s(2);
+                    let by = b.top as f32 + badge_r + s(2);
+                    canvas.fill_circle(bx, by, badge_r, dl_col, 255);
+                    let badge_txt = if dl_total > 9 { "9+".to_string() } else { dl_total.to_string() };
+                    draw_text_centered(
+                        hdc,
+                        assets.font_badge,
+                        &badge_txt,
+                        RECT {
+                            left: (bx - badge_r) as i32,
+                            top: (by - badge_r) as i32,
+                            right: (bx + badge_r) as i32,
+                            bottom: (by + badge_r) as i32,
+                        },
+                        if theme.is_dark { Rgb::new(0x09, 0x0D, 0x16) } else { Rgb::new(0xFF, 0xFF, 0xFF) },
+                    );
+                }
+            } else {
+                draw_icon_btn_bg(canvas, b, s(7), hover == HitTarget::DownloadsBtn, theme);
+                canvas.icon_download(
+                    center_x(b),
+                    center_y(b) - if dl_total > 0 { s(2) } else { 0.0 },
+                    s(13),
+                    stroke,
+                    dl_col,
+                    if dl_total > 0 { 255 } else { 235 },
+                );
+                if dl_total > 0 {
+                    let track_w = (rect_w(b) - s(10)).max(s(12));
+                    let track_x = b.left as f32 + (rect_w(b) - track_w) * 0.5;
+                    let track_y = b.bottom as f32 - s(5);
+                    let track_h = s(3).max(2.0);
+                    canvas.fill_round_rect(track_x, track_y, track_w, track_h, track_h * 0.5, theme.border, 230);
+                    let fill_w = (track_w * dl_frac.clamp(0.08, 1.0)).min(track_w);
+                    if dl_active > 0 {
+                        canvas.fill_linear_gradient_round_rect(track_x, track_y, fill_w, track_h, track_h * 0.5, theme.accent, 255, theme.accent_secondary, 255, false);
+                    } else {
+                        canvas.fill_round_rect(track_x, track_y, fill_w, track_h, track_h * 0.5, Rgb::new(0xF5, 0x9E, 0x0B), 255);
+                    }
+                    let badge_r = s(6).max(5.0);
+                    let bx = b.right as f32 - badge_r - s(1);
+                    let by = b.top as f32 + badge_r + s(1);
+                    canvas.fill_circle(bx, by, badge_r, dl_col, 255);
+                    let badge_txt = if dl_total > 9 { "9+".to_string() } else { dl_total.to_string() };
+                    draw_text_centered(
+                        hdc,
+                        assets.font_badge,
+                        &badge_txt,
+                        RECT {
+                            left: (bx - badge_r) as i32,
+                            top: (by - badge_r) as i32,
+                            right: (bx + badge_r) as i32,
+                            bottom: (by + badge_r) as i32,
+                        },
+                        if theme.is_dark { Rgb::new(0x09, 0x0D, 0x16) } else { Rgb::new(0xFF, 0xFF, 0xFF) },
+                    );
+                }
+            }
         }
 
         if layout.memory_pill.right > layout.memory_pill.left {
@@ -1650,13 +1848,7 @@ fn paint_tabs_list(
             }
             if tab.is_loading {
                 let orbit_r = s(8);
-                canvas.stroke_circle(x + r, y + r, orbit_r, stroke * 0.75, theme.border, 150);
-                canvas.stroke_arc(x + r, y + r, orbit_r, load_phase, 210.0, stroke * 1.15, accent, 255);
-                let ang = load_phase.to_radians();
-                let dx = x + r + ang.cos() * orbit_r;
-                let dy = y + r + ang.sin() * orbit_r;
-                canvas.fill_radial_glow(dx, dy, sf(4.5), sf(4.5), accent, 120);
-                canvas.fill_circle(dx, dy, sf(1.9), theme.accent_warm, 255);
+                canvas.draw_comet_ring_loader(x + r, y + r, orbit_r, load_phase, stroke * 1.25, theme.border);
             } else if is_newtab_url(&tab.url) {
                 if tab.is_private {
                     canvas.icon_flame(x + r, y + r, s(15), stroke, theme.accent_warm, 250);
@@ -1748,14 +1940,8 @@ fn paint_tabs_list(
         let fav_cy = y + h * 0.5;
         let is_sleeping_dim = tab.is_sleeping && !is_active && !tab.is_loading;
         if tab.is_loading {
-            let orbit_r = sf(5.8);
-            canvas.stroke_circle(fav_cx, fav_cy, orbit_r, stroke * 0.7, theme.border, 150);
-            canvas.stroke_arc(fav_cx, fav_cy, orbit_r, load_phase, 210.0, stroke * 1.05, accent, 255);
-            let ang = load_phase.to_radians();
-            let dx = fav_cx + ang.cos() * orbit_r;
-            let dy = fav_cy + ang.sin() * orbit_r;
-            canvas.fill_radial_glow(dx, dy, sf(3.8), sf(3.8), accent, 115);
-            canvas.fill_circle(dx, dy, sf(1.6), theme.accent_warm, 255);
+            let orbit_r = sf(6.0);
+            canvas.draw_comet_ring_loader(fav_cx, fav_cy, orbit_r, load_phase, stroke * 1.15, theme.border);
         } else if is_sleeping_dim {
             canvas.icon_theme(fav_cx, fav_cy, s(12), stroke * 0.9, theme.accent_secondary, 220, true);
         } else if is_newtab_url(&tab.url) {
@@ -2067,6 +2253,7 @@ pub fn tooltip_for_hover(
             (ext.name.clone(), *prc)
         }
         HitTarget::ExtensionsBtn => (tr(lang, "extensions").into(), layout.extensions_btn),
+        HitTarget::VpnBtn => ("WireGuard VPN".into(), layout.vpn_btn),
         HitTarget::ProfileBtn => (
             account.map(|a| a.display_name().to_string()).unwrap_or_else(|| tr(lang, "tt_profile").to_string()),
             layout.profile_btn,
@@ -2135,6 +2322,7 @@ pub fn paint_tooltip(
             (ext.name.as_str(), *prc)
         }
         HitTarget::ExtensionsBtn => ("Extensions", layout.extensions_btn),
+        HitTarget::VpnBtn => ("WireGuard VPN", layout.vpn_btn),
         HitTarget::MediaBtn => ("Mini player", layout.media_btn),
         HitTarget::HistoryBtn => ("History (Ctrl+H)", layout.history_btn),
         HitTarget::DownloadsBtn => ("Downloads (Ctrl+J)", layout.downloads_btn),

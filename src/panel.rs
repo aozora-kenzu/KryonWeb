@@ -50,6 +50,8 @@ pub enum PanelAction {
     PauseDownload(u64),
     ResumeDownload(u64),
     CancelDownload(u64),
+    RetryDownload(u64),
+    RemoveDownload(u64),
     OpenDownload(String),
     OpenDownloadFolder(String),
     ClearDownloads,
@@ -98,6 +100,29 @@ pub struct PanelHit {
     pub action: PanelAction,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelBmDragItem {
+    Bookmark(usize),
+    Folder(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct PanelBmSlot {
+    pub rect: RECT,
+    pub item: PanelBmDragItem,
+    /// Owning folder path (empty for root bookmarks and top-level folder headers).
+    pub parent_folder: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PanelBmDragVisual {
+    pub dragging: Option<PanelBmDragItem>,
+    /// Horizontal drop indicator line: `(left, right, y)`.
+    pub drop_line: Option<(i32, i32, i32)>,
+    /// Folder header highlighted as a drop destination.
+    pub highlight_folder: Option<String>,
+}
+
 fn clip_rect(a: RECT, clip: RECT) -> Option<RECT> {
     let r = RECT {
         left: a.left.max(clip.left),
@@ -138,16 +163,18 @@ pub fn paint_side_panel(
     media_status: &str,
     detected_media: &[crate::media::DetectedMedia],
     rule_count: usize,
-) -> (Vec<PanelHit>, i32) {
+    bm_drag_visual: Option<&PanelBmDragVisual>,
+) -> (Vec<PanelHit>, i32, Vec<PanelBmSlot>) {
     let s = |v: i32| (v * dpi as i32 + 48) / 96;
     let sf = |v: i32| s(v) as f32;
     let stroke = (1.4 * dpi as f32 / 96.0).max(1.1);
 
     let mut hits: Vec<PanelHit> = Vec::new();
+    let mut bm_slots: Vec<PanelBmSlot> = Vec::new();
     let pw = (panel_rect.right - panel_rect.left) as f32;
     let ph = (panel_rect.bottom - panel_rect.top) as f32;
     if pw <= 10.0 || ph <= 10.0 {
-        return (hits, 0);
+        return (hits, 0, bm_slots);
     }
 
     canvas.fill_rect(panel_rect.left as f32, panel_rect.top as f32, pw, ph, theme.toolbar_bg, 255);
@@ -334,10 +361,22 @@ pub fn paint_side_panel(
                     if !bm.folder.trim().is_empty() { continue; }
                     let row = RECT { left, top: y, right: right - s(46), bottom: y + s(48) };
                     let r_hov = hover_idx == Some(hits.len());
-                    canvas.fill_round_rect(left as f32, y as f32, body_w as f32, sf(48), sf(9), if r_hov { theme.card_hover_bg } else { theme.card_bg }, 255);
-                    canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, body_w as f32 - 1.0, sf(47), sf(9), 1.0, theme.border, 200);
+                    let is_dragging = bm_drag_visual
+                        .and_then(|v| v.dragging.as_ref())
+                        .is_some_and(|d| matches!(d, PanelBmDragItem::Bookmark(idx) if *idx == i));
+                    let fill_alpha = if is_dragging { 125 } else { 255 };
+                    let border_col = if is_dragging { theme.accent } else { theme.border };
+                    canvas.fill_round_rect(left as f32, y as f32, body_w as f32, sf(48), sf(9), if r_hov { theme.card_hover_bg } else { theme.card_bg }, fill_alpha);
+                    canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, body_w as f32 - 1.0, sf(47), sf(9), if is_dragging { 1.6 } else { 1.0 }, border_col, if is_dragging { 220 } else { 200 });
                     draw_text_ellipsis(hdc, assets.font_ui_bold, &bm.title, RECT { left: left + s(10), top: y + s(6), right: row.right - s(4), bottom: y + s(25) }, theme.text_primary);
                     draw_text_ellipsis(hdc, assets.font_badge, &bm.url, RECT { left: left + s(10), top: y + s(25), right: row.right - s(4), bottom: y + s(42) }, theme.text_muted);
+                    if let Some(clipped) = clip_rect(row, body_rc) {
+                        bm_slots.push(PanelBmSlot {
+                            rect: clipped,
+                            item: PanelBmDragItem::Bookmark(i),
+                            parent_folder: String::new(),
+                        });
+                    }
                     push_hit(&mut hits, row, PanelAction::OpenUrl(bm.url.clone()));
                     draw_pill(canvas, hdc, &mut hits, RECT { left: right - s(42), top: y + s(12), right: right - s(6), bottom: y + s(36) }, tr(lang, "delete"), false, PanelAction::RemoveBookmark(i));
                     y += s(54);
@@ -361,12 +400,35 @@ pub fn paint_side_panel(
                     let collapsed = collapsed_bm_folders.contains(&folder);
                     let hdr_rc = RECT { left, top: y, right, bottom: y + s(34) };
                     let h_hov = hover_idx == Some(hits.len());
-                    canvas.fill_round_rect(hdr_rc.left as f32, hdr_rc.top as f32, body_w as f32, sf(34), sf(8), if h_hov { theme.card_hover_bg } else { theme.tab_hover_bg }, 240);
+                    let is_dragging_folder = bm_drag_visual
+                        .and_then(|v| v.dragging.as_ref())
+                        .is_some_and(|d| matches!(d, PanelBmDragItem::Folder(ref name) if name.eq_ignore_ascii_case(&folder)));
+                    let is_drop_folder = bm_drag_visual
+                        .and_then(|v| v.highlight_folder.as_ref())
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&folder));
+                    let hdr_bg = if is_drop_folder {
+                        theme.tab_active_bg
+                    } else if h_hov {
+                        theme.card_hover_bg
+                    } else {
+                        theme.tab_hover_bg
+                    };
+                    canvas.fill_round_rect(hdr_rc.left as f32, hdr_rc.top as f32, body_w as f32, sf(34), sf(8), hdr_bg, if is_dragging_folder { 130 } else { 240 });
+                    if is_drop_folder || is_dragging_folder {
+                        canvas.stroke_round_rect(hdr_rc.left as f32 + 0.5, hdr_rc.top as f32 + 0.5, body_w as f32 - 1.0, sf(33), sf(8), if is_drop_folder { 2.0 } else { 1.4 }, theme.accent, 255);
+                    }
                     canvas.icon_folder((left + s(16)) as f32, (y + s(17)) as f32, sf(13), stroke, theme.accent_warm, 240);
                     let arrow = if collapsed { "▸" } else { "▾" };
                     let label = folder.replace('/', " / ");
                     draw_text_ellipsis(hdc, assets.font_ui_bold, &label, RECT { left: left + s(32), top: y, right: right - s(48), bottom: y + s(34) }, theme.text_primary);
                     draw_text_centered(hdc, assets.font_badge, &format!("{} {arrow}", members.len()), RECT { left: right - s(46), top: y, right: right - s(6), bottom: y + s(34) }, theme.text_muted);
+                    if let Some(clipped) = clip_rect(hdr_rc, body_rc) {
+                        bm_slots.push(PanelBmSlot {
+                            rect: clipped,
+                            item: PanelBmDragItem::Folder(folder.clone()),
+                            parent_folder: String::new(),
+                        });
+                    }
                     push_hit(&mut hits, hdr_rc, PanelAction::ToggleBookmarkFolder(folder.clone()));
                     y += s(40);
 
@@ -376,16 +438,42 @@ pub fn paint_side_panel(
                         for (i, bm) in members {
                             let row = RECT { left: il, top: y, right: right - s(46), bottom: y + s(46) };
                             let r_hov = hover_idx == Some(hits.len());
-                            canvas.fill_round_rect(il as f32, y as f32, iw as f32, sf(46), sf(8), if r_hov { theme.card_hover_bg } else { theme.card_bg }, 255);
-                            canvas.stroke_round_rect(il as f32 + 0.5, y as f32 + 0.5, iw as f32 - 1.0, sf(45), sf(8), 1.0, theme.border, 190);
+                            let is_dragging = bm_drag_visual
+                                .and_then(|v| v.dragging.as_ref())
+                                .is_some_and(|d| matches!(d, PanelBmDragItem::Bookmark(idx) if *idx == i));
+                            canvas.fill_round_rect(il as f32, y as f32, iw as f32, sf(46), sf(8), if r_hov { theme.card_hover_bg } else { theme.card_bg }, if is_dragging { 125 } else { 255 });
+                            canvas.stroke_round_rect(il as f32 + 0.5, y as f32 + 0.5, iw as f32 - 1.0, sf(45), sf(8), if is_dragging { 1.6 } else { 1.0 }, if is_dragging { theme.accent } else { theme.border }, if is_dragging { 220 } else { 190 });
                             draw_text_ellipsis(hdc, assets.font_ui_bold, &bm.title, RECT { left: il + s(10), top: y + s(5), right: row.right - s(4), bottom: y + s(24) }, theme.text_primary);
                             draw_text_ellipsis(hdc, assets.font_badge, &bm.url, RECT { left: il + s(10), top: y + s(24), right: row.right - s(4), bottom: y + s(40) }, theme.text_muted);
+                            if let Some(clipped) = clip_rect(row, body_rc) {
+                                bm_slots.push(PanelBmSlot {
+                                    rect: clipped,
+                                    item: PanelBmDragItem::Bookmark(i),
+                                    parent_folder: folder.clone(),
+                                });
+                            }
                             push_hit(&mut hits, row, PanelAction::OpenUrl(bm.url.clone()));
                             draw_pill(canvas, hdc, &mut hits, RECT { left: right - s(42), top: y + s(11), right: right - s(6), bottom: y + s(35) }, tr(lang, "delete"), false, PanelAction::RemoveBookmark(i));
                             y += s(52);
                         }
                         y += s(4);
                     }
+                }
+                if let Some((lx, rx, ly)) = bm_drag_visual.and_then(|v| v.drop_line) {
+                    let h = sf(3).max(2.0);
+                    let w = (rx - lx).max(s(20)) as f32;
+                    canvas.fill_linear_gradient_round_rect(
+                        lx as f32,
+                        ly as f32 - h * 0.5,
+                        w,
+                        h,
+                        h * 0.5,
+                        theme.accent,
+                        255,
+                        theme.accent_secondary,
+                        255,
+                        false,
+                    );
                 }
             }
         }
@@ -417,21 +505,39 @@ pub fn paint_side_panel(
                 y += s(28);
             } else {
                 for d in downloads.items.iter().take(40) {
+                    let is_exec = crate::downloads::is_executable_download(if d.path.is_empty() { &d.filename } else { &d.path });
                     canvas.fill_round_rect(left as f32, y as f32, body_w as f32, sf(78), sf(9), theme.card_bg, 255);
-                    canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, body_w as f32 - 1.0, sf(77), sf(9), 1.0, theme.border, 210);
-                    draw_text_ellipsis(hdc, assets.font_ui_bold, &d.filename, RECT { left: left + s(10), top: y + s(6), right: right - s(10), bottom: y + s(24) }, theme.text_primary);
+                    canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, body_w as f32 - 1.0, sf(77), sf(9), 1.0, if is_exec && d.state == DownloadState::Completed { Rgb::new(0xF5, 0x9E, 0x0B) } else { theme.border }, 210);
+                    let title_right = if is_exec { right - s(48) } else { right - s(10) };
+                    draw_text_ellipsis(hdc, assets.font_ui_bold, &d.filename, RECT { left: left + s(10), top: y + s(6), right: title_right, bottom: y + s(24) }, theme.text_primary);
+                    if is_exec {
+                        let warn_rc = RECT { left: right - s(44), top: y + s(7), right: right - s(10), bottom: y + s(23) };
+                        canvas.fill_round_rect(warn_rc.left as f32, warn_rc.top as f32, (warn_rc.right - warn_rc.left) as f32, (warn_rc.bottom - warn_rc.top) as f32, sf(5), Rgb::new(0xF5, 0x9E, 0x0B), 48);
+                        draw_text_centered(hdc, assets.font_badge, "!", warn_rc, Rgb::new(0xF5, 0x9E, 0x0B));
+                    }
                     draw_text_ellipsis(hdc, assets.font_badge, &d.status_label(), RECT { left: left + s(10), top: y + s(24), right: right - s(10), bottom: y + s(40) }, theme.text_muted);
 
                     let bar_w = (body_w - s(20)) as f32;
                     let bar_y = (y + s(43)) as f32;
                     canvas.fill_round_rect((left + s(10)) as f32, bar_y, bar_w, sf(5), sf(2.5 as i32).max(2.0), theme.border, 255);
                     let frac = d.progress_fraction();
-                    if frac > 0.0 {
-                        canvas.fill_linear_gradient_round_rect((left + s(10)) as f32, bar_y, bar_w * frac, sf(5), 2.5, theme.accent, 255, theme.accent_secondary, 255, false);
+                    match d.state {
+                        DownloadState::Paused if frac > 0.0 => {
+                            canvas.fill_round_rect((left + s(10)) as f32, bar_y, (bar_w * frac).max(sf(4)), sf(5), 2.5, Rgb::new(0xF5, 0x9E, 0x0B), 240);
+                        }
+                        DownloadState::Interrupted | DownloadState::Canceled => {
+                            let w = if frac > 0.0 { (bar_w * frac).max(sf(6)) } else { bar_w };
+                            canvas.fill_round_rect((left + s(10)) as f32, bar_y, w, sf(5), 2.5, Rgb::new(0xF4, 0x3F, 0x5E), if frac > 0.0 { 200 } else { 70 });
+                        }
+                        _ if frac > 0.0 => {
+                            canvas.fill_linear_gradient_round_rect((left + s(10)) as f32, bar_y, bar_w * frac, sf(5), 2.5, theme.accent, 255, theme.accent_secondary, 255, false);
+                        }
+                        _ => {}
                     }
 
                     let by = y + s(52);
                     let bh = s(22);
+                    let del_left = right - s(52);
                     match d.state {
                         DownloadState::InProgress => {
                             draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: by, right: left + s(88), bottom: by + bh }, tr(lang, "pause"), false, PanelAction::PauseDownload(d.id));
@@ -442,10 +548,18 @@ pub fn paint_side_panel(
                             draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(94), top: by, right: left + s(172), bottom: by + bh }, tr(lang, "cancel"), false, PanelAction::CancelDownload(d.id));
                         }
                         DownloadState::Completed => {
-                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: by, right: left + s(88), bottom: by + bh }, tr(lang, "open"), true, PanelAction::OpenDownload(d.path.clone()));
-                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(94), top: by, right: left + s(172), bottom: by + bh }, tr(lang, "folder"), false, PanelAction::OpenDownloadFolder(d.path.clone()));
+                            let max_two = (del_left - s(6) - (left + s(10)) - s(6)).max(s(80));
+                            let b1 = (max_two / 2).min(s(76));
+                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: by, right: left + s(10) + b1, bottom: by + bh }, tr(lang, "open"), true, PanelAction::OpenDownload(d.path.clone()));
+                            draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(16) + b1, top: by, right: left + s(16) + b1 * 2, bottom: by + bh }, tr(lang, "folder"), false, PanelAction::OpenDownloadFolder(d.path.clone()));
+                            draw_pill(canvas, hdc, &mut hits, RECT { left: del_left, top: by, right: right - s(8), bottom: by + bh }, tr(lang, "delete"), false, PanelAction::RemoveDownload(d.id));
                         }
-                        _ => {}
+                        DownloadState::Interrupted | DownloadState::Canceled => {
+                            if !d.url.is_empty() {
+                                draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: by, right: left + s(92), bottom: by + bh }, tr(lang, "retry"), true, PanelAction::RetryDownload(d.id));
+                            }
+                            draw_pill(canvas, hdc, &mut hits, RECT { left: del_left, top: by, right: right - s(8), bottom: by + bh }, tr(lang, "delete"), false, PanelAction::RemoveDownload(d.id));
+                        }
                     }
                     y += s(86);
                 }
@@ -478,10 +592,10 @@ pub fn paint_side_panel(
         PanelTab::Translate => {
             section_label(hdc, "TARGET LANGUAGE", y);
             y += s(22);
-            // Full 2x4 grid — zero chopped language labels!
-            let cols = 2;
+            let cols = 2i32;
             let gap = s(6);
             let cell_w = (body_w - gap) / cols;
+            let rows = (TRANSLATE_LANGS.len() as i32 + cols - 1) / cols;
             for (i, (code, label)) in TRANSLATE_LANGS.iter().enumerate() {
                 let r = (i as i32) / cols;
                 let c = (i as i32) % cols;
@@ -497,7 +611,7 @@ pub fn paint_side_panel(
                     PanelAction::SetTranslateTarget((*code).to_string()),
                 );
             }
-            y += 4 * s(32) + s(8);
+            y += rows * s(32) + s(8);
             let lbl = if translate_busy { "Translating..." } else { tr(lang, "translate_page") };
             draw_pill(canvas, hdc, &mut hits, RECT { left, top: y, right, bottom: y + s(34) }, lbl, true, PanelAction::TranslatePage);
             y += s(40);
@@ -561,6 +675,38 @@ pub fn paint_side_panel(
                     draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: y + s(45), right: left + s(10) + b_half, bottom: y + s(67) }, tr(lang, "media_download_btn"), true, PanelAction::DownloadMedia(i));
                     draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(16) + b_half, top: y + s(45), right: right - s(10), bottom: y + s(67) }, tr(lang, "media_copy_url"), false, PanelAction::CopyMediaUrl(i));
                     y += ch + s(8);
+                }
+            }
+            let active_media: Vec<_> = downloads
+                .items
+                .iter()
+                .filter(|d| d.id >= 1_000_000 && matches!(d.state, DownloadState::InProgress | DownloadState::Paused))
+                .collect();
+            if !active_media.is_empty() {
+                y += s(8);
+                section_label(hdc, &tr(lang, "downloads").to_ascii_uppercase(), y);
+                y += s(20);
+                for d in active_media {
+                    canvas.fill_round_rect(left as f32, y as f32, body_w as f32, sf(74), sf(9), theme.card_bg, 255);
+                    canvas.stroke_round_rect(left as f32 + 0.5, y as f32 + 0.5, body_w as f32 - 1.0, sf(73), sf(9), 1.0, theme.border, 210);
+                    draw_text_ellipsis(hdc, assets.font_ui_bold, &d.filename, RECT { left: left + s(10), top: y + s(6), right: right - s(10), bottom: y + s(24) }, theme.text_primary);
+                    draw_text_ellipsis(hdc, assets.font_badge, &d.status_label(), RECT { left: left + s(10), top: y + s(24), right: right - s(10), bottom: y + s(40) }, theme.text_muted);
+                    let bar_w = (body_w - s(20)) as f32;
+                    let bar_y = (y + s(42)) as f32;
+                    canvas.fill_round_rect((left + s(10)) as f32, bar_y, bar_w, sf(5), 2.5, theme.border, 255);
+                    let frac = d.progress_fraction();
+                    if frac > 0.0 {
+                        canvas.fill_linear_gradient_round_rect((left + s(10)) as f32, bar_y, bar_w * frac, sf(5), 2.5, theme.accent, 255, theme.accent_secondary, 255, false);
+                    }
+                    let by = y + s(50);
+                    let bh = s(20);
+                    if d.state == DownloadState::InProgress {
+                        draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: by, right: left + s(88), bottom: by + bh }, tr(lang, "pause"), false, PanelAction::PauseDownload(d.id));
+                    } else {
+                        draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(10), top: by, right: left + s(88), bottom: by + bh }, tr(lang, "resume"), true, PanelAction::ResumeDownload(d.id));
+                    }
+                    draw_pill(canvas, hdc, &mut hits, RECT { left: left + s(94), top: by, right: left + s(172), bottom: by + bh }, tr(lang, "cancel"), false, PanelAction::CancelDownload(d.id));
+                    y += s(82);
                 }
             }
         }
@@ -756,5 +902,5 @@ pub fn paint_side_panel(
         );
     }
 
-    (hits, max_scroll)
+    (hits, max_scroll, bm_slots)
 }

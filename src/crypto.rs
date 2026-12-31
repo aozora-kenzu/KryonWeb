@@ -118,6 +118,48 @@ pub fn base64url_encode(data: &[u8]) -> String {
     out
 }
 
+/// Standard Base64 decoder (RFC 4648 §4) for WireGuard keys.
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = val(bytes[i]).ok_or_else(|| "Invalid base64 character".to_string())?;
+        let b1 = if i + 1 < bytes.len() && bytes[i + 1] != b'=' {
+            val(bytes[i + 1]).ok_or_else(|| "Invalid base64 character".to_string())?
+        } else {
+            return Err("Invalid base64 length".to_string());
+        };
+        out.push((b0 << 2) | (b1 >> 4));
+        if i + 2 < bytes.len() && bytes[i + 2] != b'=' {
+            let b2 = val(bytes[i + 2]).ok_or_else(|| "Invalid base64 character".to_string())?;
+            out.push(((b1 & 0x0f) << 4) | (b2 >> 2));
+            if i + 3 < bytes.len() && bytes[i + 3] != b'=' {
+                let b3 = val(bytes[i + 3]).ok_or_else(|| "Invalid base64 character".to_string())?;
+                out.push(((b2 & 0x03) << 6) | b3);
+            }
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
 pub fn try_random_bytes(len: usize) -> Result<Vec<u8>, String> {
     let mut buf = vec![0u8; len];
     if len == 0 {

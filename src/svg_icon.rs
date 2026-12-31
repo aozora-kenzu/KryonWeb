@@ -44,6 +44,24 @@ pub fn draw_svg_icon(
     draw_svg_icon_rotated(graphics, svg, cx, cy, size, stroke, color, alpha, fill, 0.0);
 }
 
+/// Compensates for built-in padding inside Hugeicons 24x24 viewBoxes so icons read crisply
+/// at compact toolbar/panel/menu sizes without changing button hit areas.
+const ICON_OPTICAL_SCALE: f32 = 1.30;
+
+/// Render filled SVG logo (viewBox 24x24, e.g. WireGuard mono brand mark) using alternate
+/// fill rule without an overlaid stroke so fine interior cutouts stay crisp at toolbar sizes.
+pub fn draw_svg_icon_filled(
+    graphics: *mut GpGraphics,
+    svg: &str,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Rgb,
+    alpha: u8,
+) {
+    draw_svg_icon_inner(graphics, svg, cx, cy, size, 0.0, color, alpha, true, false, 1.0, 0.0);
+}
+
 /// Render Hugeicons SVG (viewBox 24x24) diputar `angle_deg` derajat di sekitar titik tengah ikon.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_svg_icon_rotated(
@@ -58,14 +76,46 @@ pub fn draw_svg_icon_rotated(
     fill: bool,
     angle_deg: f32,
 ) {
+    draw_svg_icon_inner(
+        graphics,
+        svg,
+        cx,
+        cy,
+        size,
+        stroke,
+        color,
+        alpha,
+        fill,
+        true,
+        ICON_OPTICAL_SCALE,
+        angle_deg,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_svg_icon_inner(
+    graphics: *mut GpGraphics,
+    svg: &str,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    stroke: f32,
+    color: Rgb,
+    alpha: u8,
+    fill: bool,
+    draw_stroke: bool,
+    optical_scale: f32,
+    angle_deg: f32,
+) {
     let cmds = parse_svg_commands(svg);
     if cmds.is_empty() || graphics.is_null() {
         return;
     }
 
-    let scale = size / 24.0;
-    let ox = cx - size * 0.5;
-    let oy = cy - size * 0.5;
+    let render_size = size * optical_scale;
+    let scale = render_size / 24.0;
+    let ox = cx - render_size * 0.5;
+    let oy = cy - render_size * 0.5;
     let tx_pt = |x: f32, y: f32| {
         let (rx, ry) = rotate_svg_point(x, y, angle_deg);
         (ox + rx * scale, oy + ry * scale)
@@ -131,15 +181,17 @@ pub fn draw_svg_icon_rotated(
             }
         }
 
-        let mut pen: *mut GpPen = ptr::null_mut();
-        if GdipCreatePen1(color.argb(alpha), stroke.max(1.0), UnitPixel, &mut pen) == Status(0)
-            && !pen.is_null()
-        {
-            let _ = GdipSetPenStartCap(pen, LineCapRound);
-            let _ = GdipSetPenEndCap(pen, LineCapRound);
-            let _ = GdipSetPenLineJoin(pen, LineJoinRound);
-            let _ = GdipDrawPath(graphics, pen, path);
-            let _ = GdipDeletePen(pen);
+        if draw_stroke {
+            let mut pen: *mut GpPen = ptr::null_mut();
+            if GdipCreatePen1(color.argb(alpha), stroke.max(1.0), UnitPixel, &mut pen) == Status(0)
+                && !pen.is_null()
+            {
+                let _ = GdipSetPenStartCap(pen, LineCapRound);
+                let _ = GdipSetPenEndCap(pen, LineCapRound);
+                let _ = GdipSetPenLineJoin(pen, LineJoinRound);
+                let _ = GdipDrawPath(graphics, pen, path);
+                let _ = GdipDeletePen(pen);
+            }
         }
 
         let _ = GdipDeletePath(path);

@@ -1,14 +1,26 @@
 use crate::svg_icon::draw_svg_icon;
 use crate::theme::Rgb;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject,
     DrawTextW, GetTextMetricsW, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_RTLREADING, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK,
     FW_BOLD, FW_LIGHT, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, SRCCOPY,
     TEXTMETRICW, TRANSPARENT,
 };
+
+static UI_RTL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_ui_rtl(rtl: bool) {
+    UI_RTL.store(rtl, Relaxed);
+}
+
+pub fn is_ui_rtl() -> bool {
+    UI_RTL.load(Relaxed)
+}
 use windows::Win32::Graphics::GdiPlus::{
     CombineModeReplace, FillModeAlternate, GdipAddPathArc, GdipAddPathEllipse,
     GdipClosePathFigure, GdipCreateBitmapFromFile, GdipCreateBitmapFromScan0,
@@ -627,6 +639,65 @@ impl Canvas {
         }
     }
 
+    /// Renders a tapered Comet Ring Loader using the KryonWeb icon palette
+    /// (Cyan -> Violet -> Amber) with a glowing leading head.
+    pub fn draw_comet_ring_loader(
+        &self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        head_deg: f32,
+        head_stroke: f32,
+        track_color: Rgb,
+    ) {
+        let lerp_rgb = |a: Rgb, b: Rgb, t: f32| -> Rgb {
+            let t = t.clamp(0.0, 1.0);
+            Rgb(
+                (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t).round() as u8,
+                (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t).round() as u8,
+                (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t).round() as u8,
+            )
+        };
+
+        // Palette sampled from assets/icon.png (KryonWeb ribbon icon)
+        let cyan = Rgb::new(0x18, 0xD8, 0xF0);
+        let violet = Rgb::new(0x9B, 0x51, 0xE0);
+        let amber = Rgb::new(0xFA, 0x96, 0x32);
+        let core = Rgb::new(0xFF, 0xF7, 0xE6);
+
+        // Faint circular track behind the comet tail
+        self.stroke_circle(cx, cy, r, (head_stroke * 0.60).max(0.8), track_color, 90);
+
+        let sweep_deg = 260.0f32;
+        let segments = 20usize;
+        let seg_step = sweep_deg / segments as f32;
+        let tail_start = head_deg - sweep_deg;
+
+        for i in 0..segments {
+            let t0 = i as f32 / segments as f32;
+            let t = (i as f32 + 0.5) / segments as f32;
+            let color = if t < 0.5 {
+                lerp_rgb(cyan, violet, t * 2.0)
+            } else {
+                lerp_rgb(violet, amber, (t - 0.5) * 2.0)
+            };
+            let alpha = (t.powf(1.35) * 255.0).round().clamp(12.0, 255.0) as u8;
+            let seg_stroke = (head_stroke * (0.28 + 0.72 * t)).max(0.7);
+            let seg_start = tail_start + t0 * sweep_deg;
+            let seg_sweep = seg_step + 2.5; // slight overlap eliminates hairline seams
+            self.stroke_arc(cx, cy, r, seg_start, seg_sweep, seg_stroke, color, alpha);
+        }
+
+        // Glowing comet head at the leading tip
+        let ang = head_deg.to_radians();
+        let hx = cx + ang.cos() * r;
+        let hy = cy + ang.sin() * r;
+        let glow_r = head_stroke * 2.1;
+        let core_r = (head_stroke * 0.68).max(1.2);
+        self.fill_radial_glow(hx, hy, glow_r, glow_r, amber, 135);
+        self.fill_circle(hx, hy, core_r, core, 255);
+    }
+
     pub fn draw_image(&self, img: &GdiImage, x: f32, y: f32, w: f32, h: f32) {
         unsafe {
             let _ = GdipDrawImageRect(self.graphics, img.raw(), x, y, w, h);
@@ -975,7 +1046,7 @@ impl Canvas {
         maximized: bool,
     ) {
         if maximized {
-            let h = s * 0.40;
+            let h = s * 0.50;
             self.stroke_round_rect(cx - h * 0.75, cy - h * 1.05, h * 1.75, h * 1.75, 1.0, stroke, color, alpha);
             self.stroke_round_rect(cx - h * 1.05, cy - h * 0.7, h * 1.75, h * 1.75, 1.0, stroke, color, alpha);
         } else {
@@ -1001,6 +1072,18 @@ impl Canvas {
         if active {
             self.draw_hugeicon(include_str!("../assets/icons/tick-02.svg"), cx, cy + s * 0.02, s * 0.48, stroke * 0.95, color, alpha, false);
         }
+    }
+
+    pub fn icon_wireguard(&self, cx: f32, cy: f32, s: f32, color: Rgb, alpha: u8) {
+        crate::svg_icon::draw_svg_icon_filled(
+            self.graphics,
+            include_str!("../assets/icons/wireguard.svg"),
+            cx,
+            cy,
+            s,
+            color,
+            alpha,
+        );
     }
 
     pub fn icon_private(&self, cx: f32, cy: f32, s: f32, stroke: f32, color: Rgb, alpha: u8) {
@@ -1122,16 +1205,36 @@ pub fn draw_text_ellipsis(hdc: HDC, font: HFONT, text: &str, rect: RECT, color: 
         return;
     }
     let mut rc = rect;
+    let flags = if is_ui_rtl() {
+        DT_RIGHT | DT_RTLREADING | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+    } else {
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+    };
     unsafe {
         let old = SelectObject(hdc, HGDIOBJ(font.0));
         let _ = SetBkMode(hdc, TRANSPARENT);
         let _ = SetTextColor(hdc, COLORREF(color.colorref()));
-        let _ = DrawTextW(
-            hdc,
-            &mut wide,
-            &mut rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
+        let _ = DrawTextW(hdc, &mut wide, &mut rc, flags);
+        let _ = SelectObject(hdc, old);
+    }
+}
+
+pub fn draw_text_right(hdc: HDC, font: HFONT, text: &str, rect: RECT, color: Rgb) {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    if wide.is_empty() {
+        return;
+    }
+    let mut rc = rect;
+    let flags = if is_ui_rtl() {
+        DT_LEFT | DT_RTLREADING | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+    } else {
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+    };
+    unsafe {
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(color.colorref()));
+        let _ = DrawTextW(hdc, &mut wide, &mut rc, flags);
         let _ = SelectObject(hdc, old);
     }
 }
@@ -1142,16 +1245,15 @@ pub fn draw_text_centered(hdc: HDC, font: HFONT, text: &str, rect: RECT, color: 
         return;
     }
     let mut rc = rect;
+    let mut flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+    if is_ui_rtl() {
+        flags |= DT_RTLREADING;
+    }
     unsafe {
         let old = SelectObject(hdc, HGDIOBJ(font.0));
         let _ = SetBkMode(hdc, TRANSPARENT);
         let _ = SetTextColor(hdc, COLORREF(color.colorref()));
-        let _ = DrawTextW(
-            hdc,
-            &mut wide,
-            &mut rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
+        let _ = DrawTextW(hdc, &mut wide, &mut rc, flags);
         let _ = SelectObject(hdc, old);
     }
 }
@@ -1162,11 +1264,16 @@ pub fn draw_text_wrapped(hdc: HDC, font: HFONT, text: &str, rect: RECT, color: R
         return;
     }
     let mut rc = rect;
+    let flags = if is_ui_rtl() {
+        DT_RIGHT | DT_RTLREADING | DT_WORDBREAK | DT_NOPREFIX
+    } else {
+        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX
+    };
     unsafe {
         let old = SelectObject(hdc, HGDIOBJ(font.0));
         let _ = SetBkMode(hdc, TRANSPARENT);
         let _ = SetTextColor(hdc, COLORREF(color.colorref()));
-        let _ = DrawTextW(hdc, &mut wide, &mut rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        let _ = DrawTextW(hdc, &mut wide, &mut rc, flags);
         let _ = SelectObject(hdc, old);
     }
 }

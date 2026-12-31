@@ -99,6 +99,10 @@ impl Lang {
         }
     }
 
+    pub fn is_rtl(self) -> bool {
+        matches!(self, Lang::Ar)
+    }
+
     fn index(self) -> usize {
         match self {
             Lang::En => 0,
@@ -162,6 +166,7 @@ strings! {
     "extensions_enabled" => ["Enable Extensions", "Aktifkan Ekstensi", "Activar extensiones", "启用扩展", "Bật tiện ích", "Включить расширения"],
     "pause" => ["Pause", "Jeda", "Pausa", "暂停", "Tạm dừng", "Пауза"],
     "resume" => ["Resume", "Lanjut", "Reanudar", "继续", "Tiếp tục", "Продолжить"],
+    "retry" => ["Retry", "Ulangi", "Reintentar", "重试", "Thử lại", "Повтор"],
     "ok" => ["OK", "OK", "Aceptar", "确定", "OK", "ОК"],
     "cancel" => ["Cancel", "Batal", "Cancelar", "取消", "Hủy", "Отмена"],
     "open" => ["Open", "Buka", "Abrir", "打开", "Mở", "Открыть"],
@@ -690,6 +695,10 @@ strings! {
     "carbon_saved_prefix" => ["Shield saved", "Shield menghemat", "Escudo ahorró", "护盾已节省", "Lá chắn tiết kiệm", "Щит сэкономил"],
     "carbon_pages_word" => ["pages", "halaman", "páginas", "个页面", "trang", "страниц"],
     "carbon_reset_btn" => ["Reset", "Reset", "Restablecer", "重置", "Đặt lại", "Сбросить"],
+    "carbon_history_title" => ["30-Day History", "Riwayat 30 Hari", "Historial de 30 días", "30 天历史", "Lịch sử 30 ngày", "История за 30 дней"],
+    "carbon_today_label" => ["Today", "Hari ini", "Hoy", "今天", "Hôm nay", "Сегодня"],
+    "carbon_peak_label" => ["Peak", "Puncak", "Pico", "峰值", "Đỉnh", "Пик"],
+    "carbon_no_history" => ["No daily data recorded yet", "Belum ada data harian", "Sin datos diarios aún", "暂无每日数据", "Chưa có dữ liệu hàng ngày", "Данных по дням пока нет"],
 }
 
 #[cfg(test)]
@@ -769,6 +778,9 @@ mod tests {
         assert_eq!(Lang::Pt.webview_locale(), "pt-BR");
         assert_eq!(Lang::Ar.webview_locale(), "ar-SA");
         assert_eq!(Lang::from_code("ar"), Lang::Ar);
+        assert!(Lang::Ar.is_rtl());
+        assert!(!Lang::En.is_rtl());
+        assert!(!Lang::Id.is_rtl());
         assert_eq!(Lang::from_code("unknown"), Lang::En);
     }
 }
