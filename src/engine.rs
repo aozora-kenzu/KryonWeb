@@ -829,6 +829,14 @@ impl WebViewManager {
         self.custom_doh_url = custom_url;
     }
 
+    pub fn vpn_proxy_port(&self) -> Option<u16> {
+        self.vpn_proxy_port
+    }
+
+    pub fn set_vpn_proxy_port(&mut self, port: Option<u16>) {
+        self.vpn_proxy_port = port;
+    }
+
     pub fn set_hardware_acceleration(&mut self, enabled: bool) {
         self.hardware_acceleration = enabled;
     }

@@ -607,29 +607,31 @@ impl App {
         let mut engine_cfg = EngineConfig::from_app(&config, startup_exts);
         engine_cfg.disabled_extension_ids = disabled_ext_ids;
         let port_path = storage.webview_vpn_port_path();
-        let reuse_existing_port = is_webapp || is_secondary_window;
-        let shared_proxy_port = if reuse_existing_port {
-            fs::read_to_string(&port_path)
-                .ok()
-                .and_then(|s| s.trim().parse::<u16>().ok())
-                .filter(|&p| {
-                    p != 0
-                        && std::net::TcpStream::connect_timeout(
-                            &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, p)),
-                            std::time::Duration::from_millis(120),
-                        )
-                        .is_ok()
-                })
-        } else {
-            None
-        };
-        engine_cfg.vpn_proxy_port = shared_proxy_port.or_else(|| {
-            let p = vpn.proxy_port();
-            if let Some(port) = p {
-                let _ = fs::create_dir_all(storage.webview_default_dir());
-                let _ = fs::write(&port_path, port.to_string());
+        let saved_live_port = fs::read_to_string(&port_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| {
+                p != 0
+                    && std::net::TcpStream::connect_timeout(
+                        &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, p)),
+                        std::time::Duration::from_millis(120),
+                    )
+                    .is_ok()
+            });
+        let need_vpn_proxy = vpn.is_active() || vpn.kill_switch();
+        engine_cfg.vpn_proxy_port = saved_live_port.or_else(|| {
+            if need_vpn_proxy {
+                let p = vpn.proxy_port();
+                if let Some(port) = p {
+                    let _ = fs::create_dir_all(storage.webview_default_dir());
+                    let _ = fs::write(&port_path, port.to_string());
+                }
+                p
+            } else {
+                // Remove stale port file so future windows don't waste 120ms probing a dead port
+                let _ = fs::remove_file(&port_path);
+                None
             }
-            p
         });
         let mut engine = WebViewManager::new(hwnd, storage.clone(), engine_cfg);
         engine.set_next_download_id(max_browser_dl_id.saturating_add(1).max(1));
@@ -1087,6 +1089,29 @@ impl App {
                     }
                     Err(e) => self.show_toast(&format!("QR scan failed: {e}"), ToastKind::Error),
                 }
+            }
+        }
+    }
+
+    fn ensure_vpn_proxy_attached(&mut self) {
+        if self.engine.vpn_proxy_port().is_some() {
+            return;
+        }
+        let Some(port) = self.vpn.proxy_port() else {
+            return;
+        };
+        let port_path = self.storage.webview_vpn_port_path();
+        let _ = fs::create_dir_all(self.storage.webview_default_dir());
+        let _ = fs::write(&port_path, port.to_string());
+        self.engine.set_vpn_proxy_port(Some(port));
+        if self.engine.is_env_initialized() {
+            self.engine.reset_all_envs();
+            let (tid, url, is_priv) = {
+                let t = self.tabs.active();
+                (t.id, t.url.clone(), t.is_private)
+            };
+            if !is_internal_url(&url) {
+                self.engine.open_url(tid, &url, is_priv, self.layout.content, true);
             }
         }
     }
@@ -2430,7 +2455,10 @@ impl App {
             PopupAction::OpenExtensionsPage => self.open_internal_tab(INTERNAL_EXTENSIONS),
             PopupAction::VpnToggle => {
                 match self.vpn.toggle_connect() {
-                    Ok(true) => self.show_toast("WireGuard VPN connecting…", ToastKind::Info),
+                    Ok(true) => {
+                        self.ensure_vpn_proxy_attached();
+                        self.show_toast("WireGuard VPN connecting…", ToastKind::Info);
+                    }
                     Ok(false) => self.show_toast("WireGuard VPN disconnected", ToastKind::Info),
                     Err(e) => self.show_toast(&e, ToastKind::Error),
                 }
@@ -2474,6 +2502,9 @@ impl App {
             }
             PopupAction::VpnToggleKillSwitch => {
                 let on = self.vpn.toggle_kill_switch();
+                if on {
+                    self.ensure_vpn_proxy_attached();
+                }
                 self.show_toast(
                     if on { "VPN Kill-Switch enabled" } else { "VPN Kill-Switch disabled" },
                     if on { ToastKind::Success } else { ToastKind::Info },

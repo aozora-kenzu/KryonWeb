@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.5] - 2027-01-01
+Independent WebApp/Browser Startup and On-Demand VPN Proxy Routing
+
+### Fixed
+- **WebApp-First Startup `0x8007139F` Error (`src/app.rs`, `src/engine.rs`):** Removed the `is_webapp || is_secondary_window` restriction when checking `data/webview2/default/vpn-proxy.port`, so opening the main browser while a taskbar WebApp is already running reuses the active proxy port instead of triggering `ERROR_INVALID_STATE`.
+- **On-Demand VPN Proxy Mode (`src/app.rs`, `src/engine.rs`):** When WireGuard VPN and Kill-Switch are both Off (and no sibling window has an active proxy), WebView2 launches directly without `--proxy-server`, cleaning up any stale `vpn-proxy.port` so closing a WebApp never disconnects the main browser (and vice versa). Added `ensure_vpn_proxy_attached()` to attach the proxy and re-initialize the WebView2 environment automatically when connecting VPN or enabling Kill-Switch.
+
 ## [2.0.4] - 2027-01-01
 Fix Stale VPN Proxy Port Self-Detection
 
